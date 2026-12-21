@@ -1,0 +1,3174 @@
+// VueClashMimo V2 后端（Tauri + Rust）
+// 界面与 Electron 版完全一致（Vue App.vue 原样复用），后端逻辑逐项移植自 Electron main.js：
+// 订阅/分组/规则/DNS/TUN/系统代理/终端注入/粘性切换/流量统计/代理IP/测速/日志，行为保持一致。
+// V2 与 V1 完全分开：独立数据目录（~/Library/Application Support/VueClashMimoV2）、独立端口组
+// （混合 45617/控制 19091/DNS 1054/查IP 45618起，V1 是 44617/19090/1053/44618起），控件/设置/流量/日志互不影响。
+// 唯一保留：首次启动从 V1 只复制订阅（含 URL 与已下载节点），之后两版订阅各自独立、互不回写。
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+pub struct Shared {
+    state: Value,
+    logs: Vec<Value>,
+    core: Option<Child>,
+    core_pid: u32,
+    core_started_at: i64,
+    core_elevated: bool,
+    core_stopping: bool,
+    quitting: bool,
+    desired_running: bool,
+    we_set_proxy: bool,
+    prev_snapshot: Option<Value>,
+    ip_check_port: u16,
+    last_totals: (u64, u64, i64), // up, down, t_ms
+    speed: Value,
+    last_proxy_speed: Option<Value>,
+    traffic: Option<Value>,
+    traffic_dirty: bool,
+    traffic_saved_at: i64,
+    poll_fail_logged: bool,
+    last_callback_alert_at: i64,
+    node_switch_at: i64,
+    node_switching: bool,
+    log_write_count: u64,
+    app: Option<AppHandle>,
+    net_cache: Option<(i64, Value)>,
+    traffic_prev: HashMap<String, (u64, u64, i64)>,
+    proxy_cache: Option<(i64, Value)>,
+    recovered_from: Vec<String>,
+    last_unsupported_key: String,
+    tun_learn_deadline: i64,
+    last_error_log_key: String,
+    last_error_log_at: i64,
+}
+pub type SharedState = Arc<Mutex<Shared>>;
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+// V2 独立数据目录，不与 V1 共用
+fn app_data_root() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    { home_dir().join("Library/Application Support") }
+    #[cfg(target_os = "windows")]
+    { std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home_dir().join("AppData/Roaming")) }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    { std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".local/share")) }
+}
+fn data_dir() -> PathBuf { app_data_root().join("VueClashMimoV2") }
+fn state_file() -> PathBuf { data_dir().join("state.json") }
+fn traffic_stats_file() -> PathBuf { data_dir().join("traffic-stats.json") }
+fn traffic_log_file() -> PathBuf { data_dir().join("logs").join("traffic.log") }
+fn core_log_file() -> PathBuf { data_dir().join("logs").join("core.log") }
+fn error_log_file() -> PathBuf { data_dir().join("logs").join("error.log") }
+fn config_file() -> PathBuf { data_dir().join("mihomo").join("config.yaml") }
+
+const USERDATA_NAMES: [&str; 8] = ["proxy-app", "代理上网", "畅行", "ChangXing", "ClashData", "VueMiMo", "VueClashMimo", "VueClashMimoV2"];
+const MIXED_PORT: u16 = 45617;
+const CONTROL_PORT: u16 = 19091;
+const DNS_PORT: u16 = 1054;
+const IP_CHECK_START: u16 = 45618;
+const IP_CHECK_END: u16 = 45637;
+const HOT_PORT: u16 = 46619; // 界面热更新本地静态服务器（只绑 127.0.0.1）
+// V1 端口组（44617/19090/1053/44618-44637）与 V2 自己的控制/DNS/查IP端口都不许设成混合端口
+const AVOID_PORTS: [u16; 39] = [7897,17897,44617,19090,1053,19091,1054,46619,3306,6379,11211,2375,5432,27017,8080,8000,5050,22,80,443,53,25,110,143,993,995,587,465,1433,1521,9200,5601,5672,15672,9092,2181,8848,3000,5000];
+const RESERVED: [&str; 7] = ["PROXY", "GLOBAL", "DIRECT", "REJECT", "全球智能", "香港智能", "AI专用"];
+const SUPPORTED: [&str; 10] = ["vless", "vmess", "trojan", "ss", "hysteria2", "tuic", "wireguard", "anytls", "http", "socks5"];
+
+fn validate_port(v: &Value) -> Result<u16, String> {
+    let n = v.as_f64().unwrap_or(0.0);
+    if n.fract() != 0.0 || n < 1024.0 || n > 65535.0 { return Err("端口要在 1024–65535 之间".into()); }
+    let n = n as u16;
+    if AVOID_PORTS.contains(&n) || [5173u16, 8888, 9000].contains(&n)
+        || (44618..=44637).contains(&n) || (IP_CHECK_START..=IP_CHECK_END).contains(&n) {
+        return Err(format!("{} 是常用端口或 V1/V2 正在用的端口，会冲突，换一个", n));
+    }
+    Ok(n)
+}
+fn normalize_type(t: &str) -> String {
+    let x = t.to_lowercase();
+    if x == "shadowsocks" { "ss".into() } else { x }
+}
+fn count_types(proxies: &[Value]) -> Value {
+    let mut m = Map::new();
+    for p in proxies {
+        let ty = normalize_type(p.get("type").and_then(|v| v.as_str()).unwrap_or(""));
+        let ty = if ty.is_empty() { "无type".to_string() } else { ty };
+        let c = m.get(&ty).and_then(|v| v.as_u64()).unwrap_or(0);
+        m.insert(ty, json!(c + 1));
+    }
+    Value::Object(m)
+}
+fn yaml_to_json(v: serde_yaml::Value) -> Value {
+    match v {
+        serde_yaml::Value::Null => Value::Null,
+        serde_yaml::Value::Bool(b) => json!(b),
+        serde_yaml::Value::Number(n) => {
+            if let Some(i) = n.as_i64() { json!(i) }
+            else if let Some(u) = n.as_u64() { json!(u) }
+            else if let Some(f) = n.as_f64() { json!(f) }
+            else { Value::Null }
+        }
+        serde_yaml::Value::String(s) => json!(s),
+        serde_yaml::Value::Sequence(a) => Value::Array(a.into_iter().map(yaml_to_json).collect()),
+        serde_yaml::Value::Mapping(m) => {
+            let mut o = Map::new();
+            for (k, val) in m {
+                let key = match k { serde_yaml::Value::String(s) => s, other => format!("{:?}", other) };
+                o.insert(key, yaml_to_json(val));
+            }
+            Value::Object(o)
+        }
+        serde_yaml::Value::Tagged(t) => yaml_to_json(t.value),
+    }
+}
+fn parse_yaml(text: &str) -> Option<Value> {
+    serde_yaml::from_str::<serde_yaml::Value>(text).ok().map(yaml_to_json)
+}
+fn to_yaml(v: &Value) -> String {
+    serde_yaml::to_string(v).unwrap_or_default()
+}
+fn parse_subscription(sub: &Value) -> Option<Value> {
+    sub.get("raw").and_then(|r| r.as_str()).and_then(parse_yaml)
+}
+fn subs(state: &Value) -> Vec<Value> {
+    state.get("subscriptions").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+}
+fn current_sub(state: &Value) -> Option<Value> {
+    let list = subs(state);
+    let id = state.get("currentSubId").and_then(|v| v.as_str()).unwrap_or("");
+    list.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(id)).cloned().or_else(|| list.first().cloned())
+}
+fn sanitize_sub(s: &Value) -> Value {
+    let mut o = s.as_object().cloned().unwrap_or_default();
+    o.remove("raw"); o.remove("url");
+    Value::Object(o)
+}
+fn is_us_node(name: &str) -> bool {
+    let bare = strip_sub_prefix(name);
+    ["美国","🇺🇸","洛杉矶","纽约","硅谷","西雅图","芝加哥","达拉斯","凤凰城","圣何塞","波特兰","丹佛","亚特兰大","迈阿密","United States","USA","Los Angeles","New York","Seattle","Chicago","Dallas","San Jose","Phoenix","Portland","Denver","Atlanta","Miami","Ashburn"]
+        .iter().any(|k| bare.contains(k))
+        || bare.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "US")
+}
+fn is_hk_node(name: &str) -> bool {
+    name.contains("香港") || name.contains("Hong Kong") || name.contains("🇭🇰")
+        || name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.eq_ignore_ascii_case("HK"))
+}
+fn strip_sub_prefix(name: &str) -> String {
+    let n = name.trim();
+    if n.starts_with('[') {
+        if let Some(i) = n.find(']') { return n[i + 1..].trim().to_string(); }
+    }
+    n.to_string()
+}
+
+fn default_state() -> Value {
+    json!({"port":MIXED_PORT,"ignoredAlerts":[],"mode":"rule","customRules":[],"disabledRules":[],"selectedGroup":null,
+      "selectedNode":"全球智能","forcedProxyApps":[],"subscriptions":[],"currentSubId":null,"autostart":false,
+      "tun":false,"allowLan":false,"logLevel":"warning","dnsOverride":"","ipv6":false})
+}
+fn save_state(state: &Value) {
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(state_file(), serde_json::to_string_pretty(state).unwrap_or_default());
+}
+fn migrate_state(state: &mut Value) {
+    let o = match state.as_object_mut() { Some(o) => o, None => return };
+    let port = o.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    if port == 0 || AVOID_PORTS.contains(&port) || (44618..=44637).contains(&port) || (IP_CHECK_START..=IP_CHECK_END).contains(&port) { o.insert("port".into(), json!(MIXED_PORT)); }
+    for k in ["ignoredAlerts", "customRules", "disabledRules", "forcedProxyApps", "subscriptions"] {
+        if !o.get(k).map(|v| v.is_array()).unwrap_or(false) { o.insert(k.into(), json!([])); }
+    }
+    if o.get("selectedNode").and_then(|v| v.as_str()).unwrap_or("").is_empty() { o.insert("selectedNode".into(), json!("全球智能")); }
+    if !["debug","info","warning","error"].contains(&o.get("logLevel").and_then(|v| v.as_str()).unwrap_or("")) {
+        o.insert("logLevel".into(), json!("warning"));
+    }
+    if o.get("ruleDefaultApplied").and_then(|v| v.as_bool()) != Some(true) {
+        o.insert("mode".into(), json!("rule")); o.insert("ruleDefaultApplied".into(), json!(true));
+    }
+    if !["rule","global","direct"].contains(&o.get("mode").and_then(|v| v.as_str()).unwrap_or("")) {
+        o.insert("mode".into(), json!("rule"));
+    }
+    // 旧版单订阅迁移
+    if let Some(old) = o.get("subscription").cloned() {
+        if old.get("raw").is_some() {
+            let mut item = old.as_object().cloned().unwrap_or_default();
+            item.entry("id".to_string()).or_insert_with(|| json!(format!("sub-{}", now_ms())));
+            item.entry("name".to_string()).or_insert_with(|| json!("我的订阅"));
+            let url = item.get("url").cloned();
+            let list = o.get_mut("subscriptions").and_then(|v| v.as_array_mut()).unwrap();
+            if !list.iter().any(|s| s.get("url") == url.as_ref()) {
+                let id = item.get("id").cloned();
+                list.push(Value::Object(item));
+                if o.get("currentSubId").map(|v| v.is_null()).unwrap_or(true) { o.insert("currentSubId".into(), id.unwrap_or(Value::Null)); }
+            }
+        }
+    }
+    o.remove("subscription");
+    // 补协议构成 + 订阅名去冲突
+    let mut names: Vec<String> = Vec::new();
+    if let Some(list) = o.get_mut("subscriptions").and_then(|v| v.as_array_mut()) {
+        for s in list.iter_mut() {
+            if s.get("types").is_none() {
+                if let Some(doc) = parse_subscription(s) {
+                    let proxies = doc.get("proxies").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    if let Some(so) = s.as_object_mut() { so.insert("types".into(), count_types(&proxies)); }
+                }
+            }
+            let mut name = s.get("name").and_then(|v| v.as_str()).unwrap_or("订阅").to_string();
+            if RESERVED.contains(&name.as_str()) { name.push_str("订阅"); }
+            while names.contains(&name) { name.push('·'); }
+            names.push(name.clone());
+            if let Some(so) = s.as_object_mut() { so.insert("name".into(), json!(name)); }
+        }
+    }
+    let cur_ok = {
+        let cur = o.get("currentSubId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        o.get("subscriptions").and_then(|v| v.as_array()).map(|l| l.iter().any(|s| s.get("id").and_then(|v| v.as_str()) == Some(cur.as_str()))).unwrap_or(false)
+    };
+    if !cur_ok {
+        let first = o.get("subscriptions").and_then(|v| v.as_array()).and_then(|l| l.first()).and_then(|s| s.get("id")).cloned().unwrap_or(Value::Null);
+        o.insert("currentSubId".into(), first);
+    }
+}
+// 首次启动种子：V2 自己的 state.json 不存在时，只从 V1 复制订阅 URL（不复制 raw 节点/名称/用量/设置/日志），
+// V2 用该 URL 自己下载生成自己的订阅数据；其他一切用 V2 默认值，绝不整份搬 V1 state。
+// V2 state 一旦存在就只读自己的，之后两版互不合并、互不回写（V2 删订阅不会被 V1 复活）。
+fn seed_subscriptions_from_v1() -> (Vec<Value>, Option<Value>, Vec<String>) {
+    let root = app_data_root();
+    let mut list: Vec<Value> = Vec::new();
+    let mut current: Option<Value> = None;
+    let mut from: Vec<String> = Vec::new();
+    for name in USERDATA_NAMES {
+        if name == "VueClashMimoV2" { continue; }
+        let f = root.join(name).join("proxy-app").join("state.json");
+        let st = match std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+            Some(v) => v, None => continue,
+        };
+        let mut added = 0usize;
+        for sub in st.get("subscriptions").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+            let url = sub.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if url.is_empty() || list.iter().any(|y| y.get("url").and_then(|v| v.as_str()) == Some(url.as_str())) { continue; }
+            // 只复制 URL 本身：id/名称由 V2 新生成，raw/节点/用量/到期一律不带过来，V2 自己下载
+            list.push(json!({"id": format!("sub-{}-{}", now_ms(), list.len()+1), "name": format!("订阅{}", list.len()+1), "url": url, "count": 0}));
+            added += 1;
+        }
+        if list.is_empty() {
+            if let Some(url) = st.get("subscription").and_then(|o| o.get("url")).and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                list.push(json!({"id": format!("sub-{}", now_ms()), "name": "订阅1", "url": url, "count": 0}));
+                added += 1;
+            }
+        }
+        if added > 0 {
+            from.push(format!("{}({}条订阅)", name, added));
+            if current.is_none() { current = list.first().and_then(|s| s.get("id")).cloned(); } // 不复制 V1 的 currentSubId
+        }
+    }
+    (list, current, from)
+}
+fn load_state_recover() -> (Value, Vec<String>) {
+    let mut recovered = Vec::new();
+    let mut state = default_state();
+    if let Ok(text) = std::fs::read_to_string(state_file()) {
+        if let Ok(st) = serde_json::from_str::<Value>(&text) { state = st; }
+    } else {
+        let (list, current, from) = seed_subscriptions_from_v1();
+        if !list.is_empty() {
+            if let Some(o) = state.as_object_mut() {
+                o.insert("subscriptions".into(), Value::Array(list));
+                if let Some(c) = current { o.insert("currentSubId".into(), c); }
+            }
+            recovered = from;
+        }
+    }
+    let mut merged = default_state();
+    if let (Some(m), Some(s)) = (merged.as_object_mut(), state.as_object()) {
+        for (k, v) in s { m.insert(k.clone(), v.clone()); }
+    }
+    migrate_state(&mut merged);
+    save_state(&merged);
+    (merged, recovered)
+}
+
+// ---- 下载流量统计（与 V1 一致）：downloadTotal 差分记账，每小时/每日追加 traffic.log ----
+fn local_now() -> chrono::DateTime<chrono::Local> { chrono::Local::now() }
+fn date_key(d: &chrono::DateTime<chrono::Local>) -> String { d.format("%Y-%m-%d").to_string() }
+fn hour_key(d: &chrono::DateTime<chrono::Local>) -> String { d.format("%Y-%m-%d %H").to_string() }
+fn stamp(d: &chrono::DateTime<chrono::Local>) -> String { d.format("%Y-%m-%d %H:%M:%S").to_string() }
+fn fmt_bytes(v: f64) -> String {
+    let u = ["B", "KB", "MB", "GB", "TB"];
+    let (mut i, mut n) = (0usize, v.max(0.0));
+    while n >= 1024.0 && i < u.len() - 1 { n /= 1024.0; i += 1; }
+    if i == 0 { format!("{} {}", n.round() as u64, u[i]) } else { format!("{:.2} {}", n, u[i]) }
+}
+fn load_traffic(sh: &mut Shared) {
+    if sh.traffic.is_some() { return; }
+    let mut t = std::fs::read_to_string(traffic_stats_file()).ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({"startedAt": local_now().to_rfc3339(), "hours":{}, "days":{}, "loggedHours":{}, "summarizedDays":{}, "lastDownTotal":null, "lastSampleAt":null}));
+    if let Some(o) = t.as_object_mut() {
+        for k in ["hours", "days", "loggedHours", "summarizedDays"] {
+            if !o.get(k).map(|v| v.is_object()).unwrap_or(false) { o.insert(k.into(), json!({})); }
+        }
+        if o.get("startedAt").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+            o.insert("startedAt".into(), json!(local_now().to_rfc3339()));
+        }
+    }
+    sh.traffic = Some(t);
+}
+fn save_traffic(sh: &mut Shared, force: bool) {
+    if sh.traffic.is_none() || (!sh.traffic_dirty && !force) { return; }
+    let _ = std::fs::create_dir_all(data_dir());
+    if let Some(t) = &sh.traffic {
+        let tmp = traffic_stats_file().with_extension("json.tmp");
+        if std::fs::write(&tmp, serde_json::to_string_pretty(t).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, traffic_stats_file());
+        }
+    }
+    sh.traffic_dirty = false;
+    sh.traffic_saved_at = now_ms();
+}
+fn append_traffic_log(line: &str) {
+    let f = traffic_log_file();
+    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        let _ = writeln!(fh, "{}", line);
+    }
+}
+fn finalize_traffic(sh: &mut Shared) {
+    load_traffic(sh);
+    let now = local_now();
+    let cur_hour = hour_key(&now);
+    let today = date_key(&now);
+    let mut events: Vec<(String, String)> = Vec::new();
+    let started_str = sh.traffic.as_ref().and_then(|t| t.get("startedAt")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let started = chrono::DateTime::parse_from_rfc3339(&started_str).map(|d| d.with_timezone(&chrono::Local)).unwrap_or(now);
+    if let Some(t) = sh.traffic.as_mut().and_then(|v| v.as_object_mut()) {
+        let hours: Vec<String> = t.get("hours").and_then(|v| v.as_object()).map(|o| o.keys().cloned().collect()).unwrap_or_default();
+        let mut sorted = hours; sorted.sort();
+        for k in sorted {
+            if k >= cur_hour { continue; }
+            if t.get("loggedHours").and_then(|v| v.get(&k)).and_then(|v| v.as_bool()) == Some(true) { continue; }
+            let bytes = t.get("hours").and_then(|v| v.get(&k)).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+            let partial = if hour_key(&started) == k && started.format("%M%S").to_string() != "0000" {
+                format!("（收集始于 {}，部分时段）", started.format("%H:%M:%S"))
+            } else { String::new() };
+            events.push((format!("{}:59", k), format!("{} [流量统计] {}:00–{}:59 下载流量 {}（{} B）{}", stamp(&now), k, k, fmt_bytes(bytes), bytes.round() as u64, partial)));
+            if let Some(lh) = t.get_mut("loggedHours").and_then(|v| v.as_object_mut()) { lh.insert(k, json!(true)); }
+            sh.traffic_dirty = true;
+        }
+        let days: Vec<String> = t.get("days").and_then(|v| v.as_object()).map(|o| o.keys().cloned().collect()).unwrap_or_default();
+        let mut sorted = days; sorted.sort();
+        for d in sorted {
+            if d >= today { continue; }
+            if t.get("summarizedDays").and_then(|v| v.get(&d)).and_then(|v| v.as_bool()) == Some(true) { continue; }
+            let bytes = t.get("days").and_then(|v| v.get(&d)).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+            let partial = if date_key(&started) == d && started.format("%H%M%S").to_string() != "000000" {
+                format!("（收集始于 {}，非全天）", stamp(&started))
+            } else { String::new() };
+            events.push((format!("{} 23:59:59", d), format!("{} [流量统计] {} 全天下载流量 {}（{} B，00:00–23:59）{}", stamp(&now), d, fmt_bytes(bytes), bytes.round() as u64, partial)));
+            if let Some(sd) = t.get_mut("summarizedDays").and_then(|v| v.as_object_mut()) { sd.insert(d, json!(true)); }
+            sh.traffic_dirty = true;
+        }
+    }
+    events.sort();
+    for (_, line) in &events { append_traffic_log(line); }
+    if !events.is_empty() {
+        // 账本封顶：小时 62 天、每日 400 天
+        let hour_cut = hour_key(&(now - chrono::Duration::days(62)));
+        let day_cut = date_key(&(now - chrono::Duration::days(400)));
+        if let Some(t) = sh.traffic.as_mut().and_then(|v| v.as_object_mut()) {
+            for (map, cut) in [("hours", &hour_cut), ("loggedHours", &hour_cut), ("days", &day_cut), ("summarizedDays", &day_cut)] {
+                if let Some(o) = t.get_mut(map).and_then(|v| v.as_object_mut()) {
+                    o.retain(|k, _| k >= cut);
+                }
+            }
+        }
+        save_traffic(sh, true);
+    }
+}
+fn record_traffic_sample(sh: &mut Shared, down_total: u64) {
+    load_traffic(sh);
+    let now = local_now();
+    let (prev_total, prev_at) = {
+        let t = sh.traffic.as_ref().unwrap();
+        (t.get("lastDownTotal").and_then(|v| v.as_u64()),
+         t.get("lastSampleAt").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Local)))
+    };
+    let delta = match prev_total {
+        Some(p) if down_total >= p => down_total - p,
+        Some(_) => down_total, // 内核重启累计归零
+        None => 0,
+    };
+    let mut at = prev_at.filter(|p| *p <= now).unwrap_or(now);
+    {
+        let t = sh.traffic.as_ref().unwrap();
+        let logged = t.get("loggedHours").and_then(|v| v.get(hour_key(&at))).and_then(|v| v.as_bool()) == Some(true)
+            || t.get("summarizedDays").and_then(|v| v.get(date_key(&at))).and_then(|v| v.as_bool()) == Some(true);
+        if logged { at = now; }
+    }
+    let (hk, dk) = (hour_key(&at), date_key(&at));
+    if let Some(t) = sh.traffic.as_mut().and_then(|v| v.as_object_mut()) {
+        for (map, key) in [("hours", &hk), ("days", &dk)] {
+            if let Some(o) = t.get_mut(map).and_then(|v| v.as_object_mut()) {
+                let cur = o.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+                o.insert(key.clone(), json!(cur + delta));
+            }
+        }
+        t.insert("lastDownTotal".into(), json!(down_total));
+        t.insert("lastSampleAt".into(), json!(now.to_rfc3339()));
+    }
+    sh.traffic_dirty = true;
+    finalize_traffic(sh);
+    if now_ms() - sh.traffic_saved_at > 60000 { save_traffic(sh, false); }
+}
+fn traffic_snapshot(sh: &mut Shared) -> Value {
+    load_traffic(sh);
+    let now = local_now();
+    let today = date_key(&now);
+    let yesterday = date_key(&(now - chrono::Duration::days(1)));
+    let t = sh.traffic.as_ref().unwrap();
+    let get = |map: &str, key: &str| t.get(map).and_then(|v| v.get(key)).and_then(|v| v.as_u64()).unwrap_or(0);
+    json!({"today": today, "todayDown": get("days", &today), "yesterday": yesterday,
+      "yesterdayDown": get("days", &yesterday), "hourDown": get("hours", &hour_key(&now)),
+      "startedAt": t.get("startedAt").cloned().unwrap_or(Value::Null),
+      "logFile": traffic_log_file().to_string_lossy(),
+      "logSize": std::fs::metadata(traffic_log_file()).map(|m| m.len()).unwrap_or(0)})
+}
+
+// ---- 日志：内存封顶 500、落盘 core.log、5MB 轮转 ----
+fn log_level_of(line: &str) -> String {
+    let lower = line.to_lowercase();
+    for lv in ["debug", "info", "error", "warning", "warn"] {
+        if lower.contains(&format!("level={}", lv)) || lower.contains(&format!("[{}]", lv)) {
+            return if lv == "warn" { "warning".into() } else { lv.into() };
+        }
+    }
+    "info".into()
+}
+// 错误单独追加写入 logs/error.log（只追加、永不覆盖/清空），用户直接看这个文件排查。
+// 同一条错误 60 秒内只写一次：轮询类失败每 3 秒重试，不刷爆文件也不闪界面。
+fn append_error_log(shared: &SharedState, line: &str) {
+    {
+        let mut sh = shared.lock().unwrap();
+        let now = now_ms();
+        if sh.last_error_log_key == line && now - sh.last_error_log_at < 60_000 { return; }
+        sh.last_error_log_key = line.to_string();
+        sh.last_error_log_at = now;
+    }
+    let f = error_log_file();
+    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        let _ = writeln!(fh, "{} [error] {}", chrono::Utc::now().to_rfc3339(), line);
+    }
+}
+fn push_log(shared: &SharedState, line: &str) {
+    let level = log_level_of(line);
+    if level == "error" { append_error_log(shared, line); }
+    let entry = json!({"t": local_now().format("%H:%M:%S").to_string(), "line": line, "level": level});
+    let (app, quitting) = {
+        let mut sh = shared.lock().unwrap();
+        sh.logs.push(entry.clone());
+        if sh.logs.len() > 500 { sh.logs.remove(0); }
+        sh.log_write_count += 1;
+        let rotate = sh.log_write_count % 500 == 0;
+        if rotate {
+            let f = core_log_file();
+            if std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0) > 5 * 1024 * 1024 {
+                let _ = std::fs::rename(&f, f.with_extension("log.1"));
+            }
+        }
+        (sh.app.clone(), sh.quitting)
+    };
+    let f = core_log_file();
+    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        let _ = writeln!(fh, "{} {}", chrono::Utc::now().to_rfc3339(), line);
+    }
+    if quitting { return; }
+    if let Some(app) = app { let _ = app.emit("log", entry.clone()); }
+    maybe_alert_callback(shared, line, &level);
+    maybe_switch_on_timeout(shared, line, &level);
+}
+fn maybe_alert_callback(shared: &SharedState, line: &str, level: &str) {
+    if !["error", "warning"].contains(&level) { return; }
+    let dest = match line.split("-->").nth(1) { Some(d) => d.trim(), None => return };
+    let dest = dest.split_whitespace().next().unwrap_or("");
+    let (host, port) = match dest.rsplit_once(':') { Some((h, p)) => (h.trim_matches(|c| c == '[' || c == ']').to_lowercase(), p.parse::<u16>().unwrap_or(0)), None => return };
+    if !["localhost", "127.0.0.1", "::1"].contains(&host.as_str()) { return; }
+    let lower = line.to_lowercase();
+    if !["fail", "error", "refused", "timeout", "deadline", "reset", "unreachable", "拒绝", "失败", "超时"].iter().any(|k| lower.contains(k)) { return; }
+    let (app, skip) = {
+        let mut sh = shared.lock().unwrap();
+        let state_port = sh.state.get("port").and_then(|v| v.as_u64()).unwrap_or(MIXED_PORT as u64) as u16;
+        if [state_port, CONTROL_PORT, DNS_PORT].contains(&port) { return; }
+        if now_ms() - sh.last_callback_alert_at < 5 * 60 * 1000 { return; }
+        sh.last_callback_alert_at = now_ms();
+        (sh.app.clone(), sh.quitting)
+    };
+    if skip { return; }
+    if let Some(app) = app {
+        let _ = app.emit("callback-alert", json!(format!("桌面 App 登录回调可能失败\n\n{}\n\n回调已直连不走代理；若仍失败，多半是桌面 App 没在监听回调端口，重新打开该 App 再登录一次。", line)));
+    }
+}
+
+const INTERNAL_DOMAINS: [&str; 8] = ["ip-api.com","ipinfo.io","api.ipify.org","speed.cloudflare.com","cachefly.cachefly.net","speedtest.tele2.net","proof.ovh.net","speed.hetzner.de"];
+const SERVICE_DOMAINS: [&str; 42] = ["linkedin.com","licdn.com","github.com","githubusercontent.com","githubassets.com","github.io","bbc.com","bbc.co.uk","bbci.co.uk","youtube.com","youtu.be","googlevideo.com","ytimg.com","ggpht.com","youtube-nocookie.com","twitter.com","x.com","twimg.com","t.co","facebook.com","fbcdn.net","fb.com","messenger.com","whatsapp.com","whatsapp.net","wa.me","instagram.com","cdninstagram.com","abema.tv","abema.io","anthropic.com","claude.ai","openai.com","chatgpt.com","oaistatic.com","oaiusercontent.com","bing.com","google.com","googleapis.com","gstatic.com","googleusercontent.com","gmail.com"];
+const DOMESTIC_DOMAINS: [&str; 37] = ["baidu.com","bdstatic.com","bcebos.com","baidupcs.com","qq.com","tencent.com","gtimg.cn","qpic.cn","weixin.qq.com","aliyun.com","alicdn.com","taobao.com","tmall.com","alibaba.com","antgroup.com","163.com","126.com","netease.com","bilibili.com","bilivideo.com","hdslb.com","weibo.com","sina.com.cn","zhihu.com","jd.com","360buyimg.com","douyin.com","byteimg.com","xiaohongshu.com","xhscdn.com","kuaishou.com","meituan.com","dianping.com","amap.com","autohome.com.cn","csdn.net","cn"];
+fn is_domestic_host(host: &str) -> bool {
+    host.ends_with(".cn") || DOMESTIC_DOMAINS.iter().any(|d| host == *d || host.ends_with(&format!(".{}", d)))
+}
+fn subscription_rules(state: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in subs(state) {
+        let doc = match parse_subscription(&s) { Some(d) => d, None => continue };
+        for r in doc.get("rules").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+            let r = match r.as_str() { Some(x) => x, None => continue };
+            let mut parts: Vec<String> = r.split(',').map(|x| x.trim().to_string()).collect();
+            if parts.len() < 2 { continue; }
+            if parts[0].eq_ignore_ascii_case("MATCH") { continue; }
+            let idx = if parts[parts.len() - 1] == "no-resolve" { parts.len() - 2 } else { parts.len() - 1 };
+            if !["DIRECT", "REJECT"].contains(&parts[idx].to_uppercase().as_str()) { parts[idx] = "PROXY".into(); }
+            out.push(parts.join(","));
+        }
+    }
+    out
+}
+fn build_rule_entries(state: &Value) -> Vec<(String, String)> {
+    let mut e: Vec<(String, String)> = Vec::new();
+    let add = |rule: String, source: &str, e: &mut Vec<(String, String)>| e.push((rule, source.to_string()));
+    add("DOMAIN,localhost,DIRECT".into(), "内置", &mut e);
+    add("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".into(), "内置", &mut e);
+    for x in state.get("forcedProxyApps").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+        if let Some(p) = x.get("process").and_then(|v| v.as_str()) {
+            if !p.contains(',') { add(format!("PROCESS-NAME,{},PROXY", p), "TUN监听", &mut e); }
+        }
+    }
+    for d in DOMESTIC_DOMAINS { add(format!("DOMAIN-SUFFIX,{},DIRECT", d), "国内直连", &mut e); }
+    for d in INTERNAL_DOMAINS { add(format!("DOMAIN-SUFFIX,{},PROXY", d), "内置", &mut e); }
+    for d in SERVICE_DOMAINS { add(format!("DOMAIN-SUFFIX,{},PROXY", d), "强制代理", &mut e); }
+    for d in state.get("customRules").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+        if let Some(d) = d.as_str() {
+            add(if d.contains(',') { d.to_string() } else { format!("DOMAIN-SUFFIX,{},PROXY", d) }, "手动添加", &mut e);
+        }
+    }
+    for r in subscription_rules(state) { add(r, "订阅自带", &mut e); }
+    add("MATCH,PROXY".into(), "兜底", &mut e);
+    let disabled: HashSet<String> = state.get("disabledRules").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+        .iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+    e.retain(|x| !disabled.contains(&x.0));
+    e
+}
+fn build_rules(state: &Value) -> Vec<String> { build_rule_entries(state).into_iter().map(|x| x.0).collect() }
+
+fn infra_config(state: &Value, ip_check_port: u16) -> Value {
+    let dns_override = state.get("dnsOverride").and_then(|v| v.as_str()).unwrap_or("");
+    let mut nameservers: Vec<Value> = Vec::new();
+    if !dns_override.is_empty() { nameservers.push(json!(dns_override)); }
+    for d in ["https://223.5.5.5/dns-query", "https://223.6.6.6/dns-query", "https://1.12.12.12/dns-query", "https://120.53.53.53/dns-query"] {
+        nameservers.push(json!(d));
+    }
+    json!({
+      "mixed-port": state.get("port").cloned().unwrap_or(json!(MIXED_PORT)),
+      "allow-lan": state.get("allowLan").and_then(|v| v.as_bool()).unwrap_or(false),
+      "mode": state.get("mode").cloned().unwrap_or(json!("rule")),
+      "log-level": state.get("logLevel").cloned().unwrap_or(json!("warning")),
+      "ipv6": state.get("ipv6").and_then(|v| v.as_bool()).unwrap_or(false),
+      "external-controller": format!("127.0.0.1:{}", CONTROL_PORT), "unified-delay": true,
+      "listeners": [{"name":"ip-check","type":"mixed","listen":"127.0.0.1","port":ip_check_port,"proxy":"PROXY"}],
+      "tun": {"enable": state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false), "stack":"mixed","device":"utun","mtu":1500,
+        "auto-route":true,"auto-detect-interface":true,"dns-hijack":["any:53"],"strict-route":false,
+        "endpoint-independent-nat":true,"udp-timeout":300,"route-exclude-address":["127.0.0.0/8"]},
+      "sniffer": {"enable":true,"parse-pure-ip":true,"force-dns-mapping":true,"override-destination":false,
+        "sniff":{"QUIC":{"ports":[443,8443]},"TLS":{"ports":[443,8443]},"HTTP":{"ports":[80,"8080-8880"],"override-destination":true}}},
+      "dns": {"enable":true,"ipv6":state.get("ipv6").and_then(|v| v.as_bool()).unwrap_or(false),"listen":format!("127.0.0.1:{}", DNS_PORT),
+        "enhanced-mode":"fake-ip","fake-ip-range":"198.19.0.1/16","fake-ip-filter-mode":"blacklist","prefer-h3":false,
+        "respect-rules":false,"use-hosts":false,"use-system-hosts":false,
+        "default-nameserver":["223.5.5.5","223.6.6.6","1.12.12.12","120.53.53.53"],
+        "proxy-server-nameserver":["https://223.5.5.5/dns-query","https://223.6.6.6/dns-query","https://1.12.12.12/dns-query","https://120.53.53.53/dns-query"],
+        "nameserver": nameservers, "nameserver-policy":{}, "fallback":[], "direct-nameserver":[],
+        "direct-nameserver-follow-policy":false,
+        "fallback-filter":{"geoip":true,"geoip-code":"CN","ipcidr":["240.0.0.0/4","0.0.0.0/32"],"domain":["+.google.com","+.facebook.com","+.youtube.com"]},
+        "fake-ip-filter":["*.lan","*.local","*.arpa","time.*.com","ntp.*.com","+.market.xiaomi.com","localhost.ptlogin2.qq.com","*.msftncsi.com","www.msftconnecttest.com"]},
+      "geodata-mode":true,"geo-auto-update":true,"geo-update-interval":24
+    })
+}
+fn build_config(shared: &SharedState) -> Result<Value, String> {
+    let (state, ip_port) = { let sh = shared.lock().unwrap(); (sh.state.clone(), sh.ip_check_port) };
+    let mut proxies: Vec<Value> = Vec::new();
+    let mut groups: Vec<Value> = Vec::new();
+    let mut all_names: Vec<String> = Vec::new();
+    let mut unsupported: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for s in subs(&state) {
+        let sub_name = s.get("name").and_then(|v| v.as_str()).unwrap_or("订阅").to_string();
+        let doc = match parse_subscription(&s) {
+            Some(d) => d,
+            None => { push_log(shared, &format!("level=warning 订阅「{}」YAML 解析失败，已跳过这一条，其余订阅照常", sub_name)); continue; }
+        };
+        let mut names: Vec<String> = Vec::new();
+        for p in doc.get("proxies").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+            let pname = match p.get("name").and_then(|v| v.as_str()) { Some(n) if !n.is_empty() => n.to_string(), _ => continue };
+            let ty = normalize_type(p.get("type").and_then(|v| v.as_str()).unwrap_or(""));
+            if !SUPPORTED.contains(&ty.as_str()) {
+                unsupported.push(format!("{}({})", pname, p.get("type").and_then(|v| v.as_str()).unwrap_or("无type")));
+                continue;
+            }
+            let mut name = format!("[{}] {}", sub_name, pname);
+            if seen.contains(&name) {
+                let mut i = 2;
+                while seen.contains(&format!("{} #{}", name, i)) { i += 1; }
+                name = format!("{} #{}", name, i);
+            }
+            seen.insert(name.clone());
+            let mut node = p.as_object().cloned().unwrap_or_default();
+            node.insert("name".into(), json!(name));
+            node.insert("type".into(), json!(ty));
+            if !node.contains_key("udp") && !["http", "https"].contains(&ty.as_str()) { node.insert("udp".into(), json!(true)); }
+            if ["vless", "vmess"].contains(&ty.as_str()) && !node.contains_key("xudp") { node.insert("xudp".into(), json!(true)); }
+            proxies.push(Value::Object(node));
+            names.push(name.clone());
+            all_names.push(name);
+        }
+        if !names.is_empty() {
+            groups.push(json!({"name": sub_name, "type":"select", "proxies": names, "disable-udp": false}));
+        }
+    }
+    if !unsupported.is_empty() {
+        let key = unsupported.join(",");
+        let mut sh = shared.lock().unwrap();
+        if sh.last_unsupported_key != key {
+            sh.last_unsupported_key = key;
+            drop(sh);
+            push_log(shared, &format!("level=warning 跳过内核不支持的节点 {} 个：{}", unsupported.len(), unsupported.join("、")));
+        }
+    }
+    if proxies.is_empty() {
+        return Err(if !unsupported.is_empty() {
+            format!("订阅节点协议内核都不支持：{}", unsupported.join("、"))
+        } else { "所有订阅里都没有节点，格式不对".into() });
+    }
+    let us: Vec<String> = all_names.iter().filter(|n| is_us_node(n)).cloned().collect();
+    let hk: Vec<String> = all_names.iter().filter(|n| is_hk_node(n)).cloned().collect();
+    let mut smart_pool: Vec<String> = Vec::new();
+    for n in us.iter().chain(hk.iter()) { if !smart_pool.contains(n) { smart_pool.push(n.clone()); } }
+    // 粘性切换：全球智能是 select（不自动换），延迟由 AI专用/香港智能 url-test 每 300 秒测
+    let mut smart_groups = vec![
+        json!({"name":"全球智能","type":"select","proxies": if smart_pool.is_empty() { all_names.clone() } else { smart_pool },"disable-udp":false}),
+        json!({"name":"香港智能","type":"url-test","proxies": if hk.is_empty() { all_names.clone() } else { hk },
+          "url":"http://www.gstatic.com/generate_204","interval":300,"tolerance":50,"lazy":false,"disable-udp":false}),
+        json!({"name":"AI专用","type":"url-test","proxies": if us.is_empty() { all_names.clone() } else { us },
+          "url":"http://www.gstatic.com/generate_204","interval":300,"tolerance":50,"lazy":false,"disable-udp":false}),
+    ];
+    for g in groups.iter_mut() {
+        if let Some(arr) = g.get_mut("proxies").and_then(|v| v.as_array_mut()) {
+            let mut head: Vec<Value> = ["全球智能", "香港智能", "AI专用"].iter().map(|x| json!(x)).collect();
+            head.append(arr);
+            *arr = head;
+        }
+    }
+    smart_groups.append(&mut groups);
+    let group_names: Vec<String> = smart_groups.iter().filter_map(|g| g.get("name").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+    let mut all_groups = vec![
+        json!({"name":"GLOBAL","type":"select","proxies": std::iter::once("PROXY".to_string()).chain(group_names.iter().cloned()).chain(std::iter::once("DIRECT".to_string())).collect::<Vec<_>>(),"disable-udp":false}),
+        json!({"name":"PROXY","type":"select","proxies": group_names,"disable-udp":false}),
+    ];
+    all_groups.append(&mut smart_groups);
+    let mut cfg = infra_config(&state, ip_port);
+    if let Some(o) = cfg.as_object_mut() {
+        o.insert("proxies".into(), Value::Array(proxies));
+        o.insert("proxy-groups".into(), Value::Array(all_groups));
+        o.insert("rules".into(), json!(build_rules(&state)));
+        if let Some(m) = state.get("globalMerge").and_then(|v| v.as_str()).and_then(parse_yaml) {
+            if let Some(mo) = m.as_object() { for (k, v) in mo { o.insert(k.clone(), v.clone()); } }
+        }
+        if let Some(ov) = state.get("kernelConfigOverride").and_then(|v| v.as_object()) {
+            for (k, v) in ov { o.insert(k.clone(), v.clone()); }
+        }
+        let extra: Vec<Value> = o.get("listeners").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+            .into_iter().filter(|l| l.get("name").and_then(|v| v.as_str()) != Some("ip-check")).collect();
+        let mut listeners = extra;
+        listeners.push(json!({"name":"ip-check","type":"mixed","listen":"127.0.0.1","port":ip_port,"proxy":"PROXY"}));
+        o.insert("listeners".into(), Value::Array(listeners));
+    }
+    Ok(cfg)
+}
+fn core_bin(app: &Option<AppHandle>) -> PathBuf {
+    let name = if cfg!(target_os = "macos") { "mihomo-darwin-arm64" } else if cfg!(target_os = "windows") { "mihomo-windows-amd64.exe" } else { "mihomo-linux-amd64" };
+    // 开发期：工程 core/ 目录（从 src-tauri 上级找）
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("core").join(name);
+    if dev.exists() { return dev; }
+    if let Some(app) = app {
+        if let Ok(res) = app.path().resource_dir() {
+            let p = res.join("core").join(name);
+            if p.exists() { return p; }
+        }
+    }
+    dev
+}
+fn write_config(shared: &SharedState) -> Result<PathBuf, String> {
+    let (has_sub, app) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.app.clone()) };
+    if !has_sub { return Err("还没有导入订阅链接".into()); }
+    let dir = data_dir().join("mihomo");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Geo 数据库随包带
+    for f in ["geoip.dat", "geosite.dat"] {
+        let dest = dir.join(f);
+        if dest.exists() { continue; }
+        let mut candidates = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("core").join("geo").join(f)];
+        if let Some(app) = &app {
+            if let Ok(res) = app.path().resource_dir() { candidates.push(res.join("core").join("geo").join(f)); }
+        }
+        for src in candidates { if src.exists() { let _ = std::fs::copy(&src, &dest); break; } }
+    }
+    let cfg = build_config(shared)?;
+    std::fs::write(dir.join("config.yaml"), to_yaml(&cfg)).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+fn static_proxies(state: &Value) -> Value {
+    let mut proxies = Map::new();
+    proxies.insert("DIRECT".into(), json!({"name":"DIRECT","type":"Direct","history":[]}));
+    proxies.insert("REJECT".into(), json!({"name":"REJECT","type":"Reject","history":[]}));
+    let mut sub_names: Vec<String> = Vec::new();
+    let mut all_names: Vec<String> = Vec::new();
+    let selected_group = state.get("selectedGroup").and_then(|v| v.as_str()).unwrap_or("");
+    let selected_node = state.get("selectedNode").and_then(|v| v.as_str()).unwrap_or("");
+    for sub in subs(state) {
+        let sub_name = sub.get("name").and_then(|v| v.as_str()).unwrap_or("订阅").to_string();
+        let doc = match parse_subscription(&sub) { Some(d) => d, None => continue };
+        let mut names: Vec<String> = Vec::new();
+        for node in doc.get("proxies").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+            let pname = match node.get("name").and_then(|v| v.as_str()) { Some(n) if !n.is_empty() => n, _ => continue };
+            let ty = normalize_type(node.get("type").and_then(|v| v.as_str()).unwrap_or(""));
+            if !SUPPORTED.contains(&ty.as_str()) { continue; }
+            let name = format!("[{}] {}", sub_name, pname);
+            proxies.insert(name.clone(), json!({"name": name, "type": ty, "history": []}));
+            names.push(name.clone()); all_names.push(name);
+        }
+        if !names.is_empty() {
+            sub_names.push(sub_name.clone());
+            let mut all: Vec<Value> = ["全球智能", "香港智能", "AI专用"].iter().map(|x| json!(x)).collect();
+            all.extend(names.iter().map(|n| json!(n)));
+            let now = if selected_group == sub_name && !selected_node.is_empty() { selected_node } else { "全球智能" };
+            proxies.insert(sub_name.clone(), json!({"name": sub_name, "type":"Selector", "all": all, "now": now, "history": []}));
+        }
+    }
+    let us: Vec<String> = all_names.iter().filter(|n| is_us_node(n)).cloned().collect();
+    let hk: Vec<String> = all_names.iter().filter(|n| is_hk_node(n)).cloned().collect();
+    let mut smart_pool: Vec<String> = Vec::new();
+    for n in us.iter().chain(hk.iter()) { if !smart_pool.contains(n) { smart_pool.push(n.clone()); } }
+    let smart_now = |members: &[String]| if members.iter().any(|m| m == selected_node) { selected_node.to_string() } else { String::new() };
+    let global_all = if smart_pool.is_empty() { all_names.clone() } else { smart_pool.clone() };
+    let global_now = { let n = smart_now(&smart_pool); if !n.is_empty() { n } else { global_all.first().cloned().unwrap_or_default() } };
+    proxies.insert("全球智能".into(), json!({"name":"全球智能","type":"Selector","all":global_all,"now":global_now,"history":[]}));
+    let hk_all = if hk.is_empty() { all_names.clone() } else { hk.clone() };
+    proxies.insert("香港智能".into(), json!({"name":"香港智能","type":"URLTest","all":hk_all.clone(),"now":smart_now(&hk_all),"history":[]}));
+    let us_all = if us.is_empty() { all_names.clone() } else { us.clone() };
+    proxies.insert("AI专用".into(), json!({"name":"AI专用","type":"URLTest","all":us_all.clone(),"now":smart_now(&us_all),"history":[]}));
+    let mut group_names = vec!["全球智能".to_string(), "香港智能".into(), "AI专用".into()];
+    group_names.extend(sub_names.iter().cloned());
+    let cur_group = if group_names.iter().any(|g| g == selected_group) { selected_group.to_string() }
+        else { current_sub(state).and_then(|s| s.get("name").and_then(|v| v.as_str()).map(|x| x.to_string()))
+            .unwrap_or_else(|| sub_names.first().cloned().unwrap_or_else(|| "全球智能".into())) };
+    proxies.insert("PROXY".into(), json!({"name":"PROXY","type":"Selector","all":group_names.clone(),"now":cur_group,"history":[]}));
+    let mut global = vec!["PROXY".to_string()]; global.extend(group_names); global.push("DIRECT".into());
+    proxies.insert("GLOBAL".into(), json!({"name":"GLOBAL","type":"Selector","all":global,"now":"PROXY","history":[]}));
+    json!({"proxies": proxies})
+}
+
+// ---- 内核控制接口（127.0.0.1:19091，纯 std HTTP）----
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b { b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)) }
+    }
+    out
+}
+fn http_local(method: &str, path: &str, body: Option<&Value>, timeout_ms: u64) -> Result<Value, String> {
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect_timeout(&format!("127.0.0.1:{}", CONTROL_PORT).parse().unwrap(), Duration::from_millis(timeout_ms))
+        .map_err(|e| format!("内核接口连不上：{}", e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(timeout_ms)));
+    let data = body.map(|b| b.to_string()).unwrap_or_default();
+    let req = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        method, path, CONTROL_PORT, data.len(), data);
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let body_text = text.split("\r\n\r\n").nth(1).unwrap_or("");
+    // chunked 传输解码
+    let decoded = if text.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = String::new(); let mut rest = body_text;
+        loop {
+            let (size_line, after) = match rest.split_once("\r\n") { Some(x) => x, None => break };
+            let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+            if size == 0 { break; }
+            out.push_str(&after.chars().take(size).collect::<String>());
+            rest = &after[size.min(after.len())..];
+            rest = rest.strip_prefix("\r\n").unwrap_or(rest);
+        }
+        out
+    } else { body_text.to_string() };
+    if decoded.trim().is_empty() { return Ok(json!({})); }
+    serde_json::from_str(&decoded).or_else(|_| Ok(json!({"raw": decoded})))
+}
+fn core_api(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    http_local(method, path, body, 8000)
+}
+fn core_running(shared: &SharedState) -> bool {
+    let mut sh = shared.lock().unwrap();
+    if sh.core_elevated { return sh.core_pid > 0; }
+    match sh.core.as_mut() {
+        Some(child) => match child.try_wait() { Ok(None) => true, _ => { sh.core = None; sh.core_pid = 0; sh.core_started_at = 0; false } },
+        None => false,
+    }
+}
+fn run_cmd(cmd: &str, args: &[&str]) -> (bool, String) {
+    match Command::new(cmd).args(args).output() {
+        Ok(o) => (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string()),
+        Err(e) => (false, e.to_string()),
+    }
+}
+fn run_cmd_timeout(cmd: &str, args: &[&str], secs: u64) -> String {
+    let mut child = match Command::new(cmd).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+        Ok(c) => c, Err(_) => return String::new(),
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let mut out = String::new();
+                if let Some(mut so) = child.stdout.take() { let _ = so.read_to_string(&mut out); }
+                return out;
+            }
+            Ok(None) => {
+                if start.elapsed() > Duration::from_secs(secs) { let _ = child.kill(); return String::new(); }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return String::new(),
+        }
+    }
+}
+
+// ---- 系统代理（macOS networksetup / Linux gsettings）----
+fn mac_services() -> Vec<String> {
+    let (_, out) = run_cmd("networksetup", &["-listallnetworkservices"]);
+    out.lines().skip(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.starts_with('*')).collect()
+}
+fn parse_proxy_out(out: &str) -> Value {
+    let get = |k: &str| out.lines().find_map(|l| l.strip_prefix(&format!("{}:", k))).map(|v| v.trim().to_string()).unwrap_or_default();
+    json!({"enabled": get("Enabled").eq_ignore_ascii_case("yes"), "host": get("Server"),
+      "port": get("Port").parse::<u64>().unwrap_or(0)})
+}
+fn system_proxy_states(shared: &SharedState) -> Value {
+    {
+        let sh = shared.lock().unwrap();
+        if let Some((t, v)) = &sh.proxy_cache {
+            if now_ms() - t < 2000 { return v.clone(); }
+        }
+    }
+    let result = system_proxy_states_raw();
+    let mut sh = shared.lock().unwrap();
+    sh.proxy_cache = Some((now_ms(), result.clone()));
+    result
+}
+fn system_proxy_states_raw() -> Value {
+    #[cfg(target_os = "macos")]
+    {
+        let mut out = Vec::new();
+        for svc in mac_services() {
+            let (_, w) = run_cmd("networksetup", &["-getwebproxy", &svc]);
+            let (_, sec) = run_cmd("networksetup", &["-getsecurewebproxy", &svc]);
+            let (_, socks) = run_cmd("networksetup", &["-getsocksfirewallproxy", &svc]);
+            out.push(json!({"service": svc, "web": parse_proxy_out(&w), "secure": parse_proxy_out(&sec), "socks": parse_proxy_out(&socks)}));
+        }
+        return Value::Array(out);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (_, mode) = run_cmd("gsettings", &["get", "org.gnome.system.proxy", "mode"]);
+        let (_, host) = run_cmd("gsettings", &["get", "org.gnome.system.proxy.http", "host"]);
+        let (_, port) = run_cmd("gsettings", &["get", "org.gnome.system.proxy.http", "port"]);
+        let port: u64 = port.trim().parse().unwrap_or(0);
+        if mode.contains("manual") && port > 0 {
+            return json!([{"service":"GNOME","web":{"enabled":true,"host":host.trim().trim_matches('\''),"port":port}}]);
+        }
+        return json!([]);
+    }
+    #[allow(unreachable_code)]
+    let fallback = json!([]);
+    fallback
+}
+fn is_ours(x: &Value, port: u64) -> bool {
+    x.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+        && x.get("host").and_then(|v| v.as_str()) == Some("127.0.0.1")
+        && x.get("port").and_then(|v| v.as_u64()) == Some(port)
+}
+fn state_port(shared: &SharedState) -> u64 {
+    shared.lock().unwrap().state.get("port").and_then(|v| v.as_u64()).unwrap_or(MIXED_PORT as u64)
+}
+fn detect_conflict(shared: &SharedState) -> (Value, Vec<Value>) {
+    let states = system_proxy_states(shared);
+    let port = state_port(shared);
+    let mut conflicts = Vec::new();
+    for st in states.as_array().cloned().unwrap_or_default() {
+        for k in ["web", "secure", "socks"] {
+            if let Some(x) = st.get(k) {
+                let enabled = x.get("enabled").and_then(|v| v.as_bool()) == Some(true);
+                let p = x.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                if enabled && p > 0 && !is_ours(x, port) {
+                    conflicts.push(json!({"service": st.get("service"), "kind": k, "host": x.get("host"), "port": p}));
+                }
+            }
+        }
+    }
+    (states, conflicts)
+}
+fn set_system_proxy(shared: &SharedState, on: bool) -> Result<String, String> {
+    { shared.lock().unwrap().proxy_cache = None; }
+    let port = state_port(shared);
+    #[cfg(target_os = "macos")]
+    {
+        for svc in mac_services() {
+            if on {
+                let ps = port.to_string();
+                run_cmd("networksetup", &["-setwebproxy", &svc, "127.0.0.1", &ps]);
+                run_cmd("networksetup", &["-setsecurewebproxy", &svc, "127.0.0.1", &ps]);
+                run_cmd("networksetup", &["-setsocksfirewallproxy", &svc, "127.0.0.1", &ps]);
+                run_cmd("networksetup", &["-setproxybypassdomains", &svc, "localhost", "127.0.0.1", "*.local"]);
+                run_cmd("networksetup", &["-setwebproxystate", &svc, "on"]);
+                run_cmd("networksetup", &["-setsecurewebproxystate", &svc, "on"]);
+                run_cmd("networksetup", &["-setsocksfirewallproxystate", &svc, "on"]);
+            } else {
+                run_cmd("networksetup", &["-setwebproxystate", &svc, "off"]);
+                run_cmd("networksetup", &["-setsecurewebproxystate", &svc, "off"]);
+                run_cmd("networksetup", &["-setsocksfirewallproxystate", &svc, "off"]);
+            }
+        }
+        if on {
+            let states = system_proxy_states(shared);
+            let ok = states.as_array().map(|a| a.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| is_ours(x, port)).unwrap_or(false)))).unwrap_or(false);
+            if !ok { return Err(format!("系统代理写入后回读不是 127.0.0.1:{}，可能被其他软件改走或权限不足", port)); }
+        }
+        return Ok(format!("macOS 系统代理已{}", if on { "开启" } else { "关闭" }));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        run_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", if on { "manual" } else { "none" }]);
+        if on {
+            for t in ["http", "https", "socks"] {
+                run_cmd("gsettings", &["set", &format!("org.gnome.system.proxy.{}", t), "host", "127.0.0.1"]);
+                run_cmd("gsettings", &["set", &format!("org.gnome.system.proxy.{}", t), "port", &port.to_string()]);
+            }
+        }
+        return Ok(format!("系统代理已{}", if on { "开启" } else { "关闭" }));
+    }
+    #[allow(unreachable_code)]
+    Ok("此平台系统代理未实现（Windows 待补），终端注入可用".into())
+}
+fn restore_snapshot(snap: &Value) {
+    #[cfg(target_os = "macos")]
+    for st in snap.as_array().cloned().unwrap_or_default() {
+        let svc = st.get("service").and_then(|v| v.as_str()).unwrap_or("");
+        for (k, cmd, state_cmd) in [("web", "-setwebproxy", "-setwebproxystate"), ("secure", "-setsecurewebproxy", "-setsecurewebproxystate"), ("socks", "-setsocksfirewallproxy", "-setsocksfirewallproxystate")] {
+            if let Some(x) = st.get(k) {
+                let host = x.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                let port = x.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                if !host.is_empty() && port > 0 { run_cmd("networksetup", &[cmd, svc, host, &port.to_string()]); }
+                run_cmd("networksetup", &[state_cmd, svc, if x.get("enabled").and_then(|v| v.as_bool()) == Some(true) { "on" } else { "off" }]);
+            }
+        }
+    }
+}
+const MARK: &str = "# >>> vueclashmimo-v2 >>>";
+const MARK_END: &str = "# <<< vueclashmimo-v2 <<<";
+fn set_terminal_env(shared: &SharedState, on: bool) -> String {
+    let port = state_port(shared);
+    let block = format!("{}\nexport http_proxy=http://127.0.0.1:{} https_proxy=http://127.0.0.1:{} all_proxy=socks5://127.0.0.1:{} no_proxy=localhost,127.0.0.1,*.local,*.baidu.com,*.bdstatic.com,*.qq.com,*.tencent.com,*.aliyun.com,*.taobao.com,*.163.com,*.bilibili.com,*.weibo.com,*.zhihu.com,*.jd.com,*.cn\n{}\n",
+        MARK, port, port, port, MARK_END);
+    for f in [home_dir().join(".zshrc"), home_dir().join(".bashrc")] {
+        let mut txt = std::fs::read_to_string(&f).unwrap_or_default();
+        if let (Some(a), Some(b)) = (txt.find(MARK), txt.find(MARK_END)) {
+            let end = b + MARK_END.len();
+            let end = if txt[end..].starts_with('\n') { end + 1 } else { end };
+            txt.replace_range(a..end, "");
+        }
+        if on {
+            if !txt.is_empty() && !txt.ends_with('\n') { txt.push('\n'); }
+            txt.push_str(&block);
+        }
+        let _ = std::fs::write(&f, txt);
+    }
+    if on { "终端环境变量已注入（新开终端生效）".into() } else { "终端环境变量已清除".into() }
+}
+
+fn delay_one(name: &str, timeout: u64) -> u64 {
+    let path = format!("/proxies/{}/delay?url={}&timeout={}", url_encode(name), url_encode("http://www.gstatic.com/generate_204"), timeout);
+    core_api("GET", &path, None).ok().and_then(|d| d.get("delay").and_then(|v| v.as_u64())).unwrap_or(0)
+}
+fn delay_all(names: Vec<String>) -> Value {
+    // 并发上限 48
+    let out = Arc::new(Mutex::new(Map::new()));
+    let idx = Arc::new(AtomicU64::new(0));
+    let names = Arc::new(names);
+    let mut handles = Vec::new();
+    for _ in 0..48.min(names.len()) {
+        let (out, idx, names) = (out.clone(), idx.clone(), names.clone());
+        handles.push(std::thread::spawn(move || loop {
+            let i = idx.fetch_add(1, Ordering::SeqCst) as usize;
+            if i >= names.len() { break; }
+            let d = delay_one(&names[i], 3000);
+            out.lock().unwrap().insert(names[i].clone(), json!(d));
+        }));
+    }
+    for h in handles { let _ = h.join(); }
+    Value::Object(Arc::try_unwrap(out).map(|m| m.into_inner().unwrap()).unwrap_or_default())
+}
+fn pick_fastest_alive(shared: &SharedState) -> Option<(String, u64)> {
+    let p = core_api("GET", "/proxies", None).ok()?;
+    let proxies = p.get("proxies")?.as_object()?.clone();
+    let names: Vec<String> = proxies.values()
+        .filter(|x| x.get("all").is_none())
+        .filter_map(|x| x.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .filter(|n| !["DIRECT", "REJECT", "GLOBAL", "PROXY"].contains(&n.as_str())).collect();
+    if names.is_empty() { return None; }
+    let delays = delay_all(names);
+    let mut alive: Vec<(String, u64)> = delays.as_object().map(|o| o.iter()
+        .filter_map(|(k, v)| v.as_u64().filter(|d| *d > 0).map(|d| (k.clone(), d))).collect()).unwrap_or_default();
+    alive.sort_by(|a, b| is_us_node(&b.0).cmp(&is_us_node(&a.0)).then(a.1.cmp(&b.1)));
+    let (name, delay) = alive.into_iter().next()?;
+    let sub_names: Vec<String> = { let sh = shared.lock().unwrap(); subs(&sh.state).iter().filter_map(|s| s.get("name").and_then(|v| v.as_str()).map(|x| x.to_string())).collect() };
+    for g in proxies.values() {
+        let all: Vec<String> = g.get("all").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+        if all.contains(&name) && g.get("type").and_then(|v| v.as_str()) == Some("Selector") {
+            if let Some(gn) = g.get("name").and_then(|v| v.as_str()) {
+                let _ = core_api("PUT", &format!("/proxies/{}", url_encode(gn)), Some(&json!({"name": name})));
+            }
+        }
+    }
+    if let Some(grp) = proxies.values().find(|g| {
+        let all: Vec<String> = g.get("all").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+        all.contains(&name) && g.get("name").and_then(|v| v.as_str()).map(|n| sub_names.contains(&n.to_string())).unwrap_or(false)
+    }) {
+        if let Some(gn) = grp.get("name").and_then(|v| v.as_str()) {
+            let _ = core_api("PUT", "/proxies/PROXY", Some(&json!({"name": gn})));
+        }
+    }
+    let _ = core_api("PUT", "/proxies/GLOBAL", Some(&json!({"name": "PROXY"})));
+    Some((name, delay))
+}
+fn maybe_switch_on_timeout(shared: &SharedState, line: &str, level: &str) {
+    if !["error", "warning"].contains(&level) { return; }
+    let lower = line.to_lowercase();
+    if !(lower.contains("dial proxy") || lower.contains("dial global")) { return; }
+    if !(lower.contains("timeout") || lower.contains("deadline exceeded")) { return; }
+    {
+        let mut sh = shared.lock().unwrap();
+        if sh.node_switching || now_ms() - sh.node_switch_at < 30000 { return; }
+        sh.node_switching = true; sh.node_switch_at = now_ms();
+    }
+    let shared2 = shared.clone();
+    std::thread::spawn(move || {
+        let result = (|| -> Option<()> {
+            let p = core_api("GET", "/proxies", None).ok()?;
+            let mut cur = p.get("proxies")?.get("PROXY")?.get("now")?.as_str()?.to_string();
+            for _ in 0..5 {
+                match p.get("proxies")?.get(&cur).and_then(|g| g.get("now")).and_then(|v| v.as_str()) {
+                    Some(n) if n != cur => cur = n.to_string(),
+                    _ => break,
+                }
+            }
+            if delay_one(&cur, 3000) > 0 { return Some(()); } // 当前节点还活，不切
+            match pick_fastest_alive(&shared2) {
+                Some((name, delay)) => push_log(&shared2, &format!("节点超时已自动切换到 {}（延迟 {}ms）", name, delay)),
+                None => push_log(&shared2, "level=error 节点超时且无可用节点可切换，看日志文件"),
+            }
+            Some(())
+        })();
+        let _ = result;
+        shared2.lock().unwrap().node_switching = false;
+    });
+}
+fn apply_selection(shared: &SharedState) {
+    if !core_running(shared) { return; }
+    let _ = core_api("PUT", "/proxies/GLOBAL", Some(&json!({"name": "PROXY"})));
+    let (grp, node) = {
+        let sh = shared.lock().unwrap();
+        let smart = ["全球智能", "香港智能", "AI专用"];
+        let sel = sh.state.get("selectedGroup").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let grp = if smart.contains(&sel.as_str()) || subs(&sh.state).iter().any(|x| x.get("name").and_then(|v| v.as_str()) == Some(sel.as_str())) {
+            Some(sel)
+        } else {
+            current_sub(&sh.state).and_then(|s| s.get("name").and_then(|v| v.as_str()).map(|x| x.to_string()))
+        };
+        (grp, sh.state.get("selectedNode").and_then(|v| v.as_str()).unwrap_or("").to_string())
+    };
+    if let Some(grp) = grp {
+        let _ = core_api("PUT", "/proxies/PROXY", Some(&json!({"name": grp})));
+        if !node.is_empty() && !["全球智能", "香港智能", "AI专用"].contains(&grp.as_str()) {
+            let _ = core_api("PUT", &format!("/proxies/{}", url_encode(&grp)), Some(&json!({"name": node})));
+        }
+    }
+}
+fn port_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+fn start_core(shared: &SharedState) -> Result<String, String> {
+    if core_running(shared) { return Ok("内核已在运行".into()); }
+    {
+        let mut sh = shared.lock().unwrap();
+        let state_port = sh.state.get("port").and_then(|v| v.as_u64()).unwrap_or(MIXED_PORT as u64) as u16;
+        sh.ip_check_port = (IP_CHECK_START..=IP_CHECK_END).find(|p| *p != state_port && *p != CONTROL_PORT && *p != DNS_PORT && port_free(*p)).unwrap_or(IP_CHECK_START);
+    }
+    let dir = write_config(shared)?;
+    let (tun, app) = { let sh = shared.lock().unwrap(); (sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false), sh.app.clone()) };
+    let bin = core_bin(&app);
+    if !bin.exists() { return Err(format!("找不到 mihomo 内核文件：{}", bin.display())); }
+    if tun && cfg!(target_os = "macos") {
+        let log = core_log_file();
+        if let Some(d) = log.parent() { let _ = std::fs::create_dir_all(d); }
+        let q = |x: &Path| format!("'{}'", x.to_string_lossy().replace('\'', "'\\''"));
+        let shell_cmd = format!("nohup {} -d {} >> {} 2>&1 & echo $!", q(&bin), q(&dir), q(&log));
+        let script = format!("do shell script {} with administrator privileges", serde_json::to_string(&shell_cmd).unwrap());
+        let (ok, out) = run_cmd("osascript", &["-e", &script]);
+        if !ok { return Err("TUN 管理员授权被取消或失败，未开启虚拟网卡".into()); }
+        let pid: u32 = out.trim().parse().unwrap_or(0);
+        {
+            let mut sh = shared.lock().unwrap();
+            sh.core_pid = pid; sh.core_elevated = true; sh.core = None;
+        }
+        push_log(shared, &format!("TUN 内核已以管理员权限启动 pid={}", pid));
+    } else {
+        let mut child = Command::new(&bin).arg("-d").arg(&dir)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|e| format!("内核启动失败：{}", e))?;
+        let pid = child.id();
+        for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+                     child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)] {
+            if let Some(pipe) = pipe {
+                let shared2 = shared.clone();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(pipe).lines() {
+                        match line { Ok(l) if !l.is_empty() => push_log(&shared2, &l), _ => break }
+                    }
+                });
+            }
+        }
+        let mut sh = shared.lock().unwrap();
+        sh.core = Some(child); sh.core_pid = pid; sh.core_elevated = false;
+    }
+    for _ in 0..40 {
+        if core_api("GET", "/version", None).is_ok() {
+            {
+                let mut sh = shared.lock().unwrap();
+                if sh.core_started_at == 0 { sh.core_started_at = now_ms(); }
+            }
+            apply_selection(shared);
+            return Ok("内核已启动".into());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // 启动超时清掉标记，否则永远回「已在运行」拉不起来
+    stop_core(shared);
+    Err("内核启动超时，看日志文件".into())
+}
+fn ensure_core(shared: &SharedState) -> Result<String, String> {
+    if core_running(shared) { return Ok("内核已在运行".into()); }
+    let has = { let sh = shared.lock().unwrap(); !subs(&sh.state).is_empty() };
+    if !has {
+        push_log(shared, "level=error 内核未启动：还没有导入订阅链接");
+        return Err("还没有导入订阅链接".into());
+    }
+    start_core(shared)
+}
+fn stop_core(shared: &SharedState) -> String {
+    let (elevated, pid) = { let sh = shared.lock().unwrap(); (sh.core_elevated, sh.core_pid) };
+    if elevated && pid > 0 {
+        let script = format!("do shell script \"kill {}\" with administrator privileges", pid);
+        let (ok, _) = run_cmd("osascript", &["-e", &script]);
+        let mut sh = shared.lock().unwrap();
+        sh.core = None; sh.core_pid = 0; sh.core_started_at = 0; sh.core_elevated = false;
+        return if ok { "TUN 内核已停止".into() } else { "TUN 内核停止授权被取消，它可能还在运行".into() };
+    }
+    let child = { let mut sh = shared.lock().unwrap(); sh.core_stopping = true; sh.core.take() };
+    match child {
+        Some(mut child) => {
+            let _ = child.kill();
+            let start = Instant::now();
+            loop {
+                match child.try_wait() { Ok(Some(_)) => break, _ => {
+                    if start.elapsed() > Duration::from_millis(2500) { let _ = child.kill(); break; }
+                    std::thread::sleep(Duration::from_millis(50));
+                } }
+            }
+            let mut sh = shared.lock().unwrap();
+            sh.core_pid = 0; sh.core_started_at = 0; sh.core_elevated = false; sh.core_stopping = false;
+            "内核已停止".into()
+        }
+        None => { shared.lock().unwrap().core_stopping = false; String::new() }
+    }
+}
+fn reload_core(shared: &SharedState) -> Result<(), String> {
+    if !core_running(shared) {
+        let (has, active) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.desired_running || sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
+        if has && active {
+            if let Err(e) = ensure_core(shared) { push_log(shared, &format!("level=error 内核启动失败：{}", e)); }
+        }
+        return Ok(());
+    }
+    let (was_proxy, snap) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.prev_snapshot.clone()) };
+    stop_core(shared);
+    { shared.lock().unwrap().prev_snapshot = snap; }
+    ensure_core(shared)?;
+    if was_proxy {
+        { shared.lock().unwrap().desired_running = true; }
+        set_system_proxy(shared, true)?;
+        { shared.lock().unwrap().we_set_proxy = true; }
+        set_terminal_env(shared, true);
+    }
+    Ok(())
+}
+fn stop_system_proxy_only(shared: &SharedState) -> String {
+    { shared.lock().unwrap().desired_running = false; }
+    let mut msgs: Vec<String> = Vec::new();
+    let (_, conflicts) = detect_conflict(shared);
+    let states = system_proxy_states(shared);
+    let port = state_port(shared);
+    let ours = states.as_array().map(|a| a.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| is_ours(x, port)).unwrap_or(false)))).unwrap_or(false);
+    if ours {
+        match set_system_proxy(shared, false) { Ok(m) => msgs.push(m), Err(e) => msgs.push(format!("关系统代理失败：{}", e)) }
+        let snap = { let mut sh = shared.lock().unwrap(); let s = sh.prev_snapshot.take(); sh.we_set_proxy = false; s };
+        if let Some(snap) = snap { restore_snapshot(&snap); msgs.push("已还原接管前的系统代理设置".into()); }
+    } else if !conflicts.is_empty() {
+        msgs.push("系统代理现在是其他软件的，未动它".into());
+    } else {
+        msgs.push("系统代理未指向本软件，未做还原".into());
+    }
+    msgs.push(set_terminal_env(shared, false));
+    let tun_on = shared.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !tun_on && core_running(shared) { msgs.push(stop_core(shared)); } // 关代理且 TUN 关=停内核释放占用
+    msgs.into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join("；")
+}
+fn require_subscription(shared: &SharedState, action: &str) -> Result<(), String> {
+    let ok = { let sh = shared.lock().unwrap(); subs(&sh.state).iter().any(|x| x.get("raw").is_some()) };
+    if ok { return Ok(()); }
+    let msg = format!("没有订阅，不能{}：先到「订阅」页导入 Clash YAML 订阅链接（V2 数据目录 {} 独立于 V1）", action, data_dir().display());
+    push_log(shared, &format!("level=error {}", msg));
+    Err(msg)
+}
+fn start_all(shared: &SharedState, force: bool) -> Result<String, String> {
+    require_subscription(shared, "打开系统代理")?;
+    let (states, conflicts) = detect_conflict(shared);
+    if !conflicts.is_empty() {
+        let sibling_only = conflicts.iter().all(|c| c.get("port").and_then(|x| x.as_u64()) == Some(44617));
+        if sibling_only { push_log(shared, "系统代理原指向 V1(44617)，V2 直接接管；V1 看门狗会让出并停其内核"); }
+        if !force && !sibling_only {
+            let desc: Vec<String> = {
+                let mut v: Vec<String> = conflicts.iter().map(|c| format!("{}:{}",
+                    c.get("host").and_then(|x| x.as_str()).unwrap_or(""),
+                    c.get("port").and_then(|x| x.as_u64()).unwrap_or(0))).collect();
+                v.sort(); v.dedup(); v
+            };
+            let hint = if conflicts.iter().any(|c| c.get("port").and_then(|x| x.as_u64()) == Some(7897)) { "（7897 多半是 Clash Verge）" } else { "" };
+            return Err(format!("CONFLICT:系统代理现在指向 {}{}，另一个代理软件正在管网络。两个代理同时开，网络只听系统代理指向的那一个。", desc.join("、"), hint));
+        }
+        shared.lock().unwrap().prev_snapshot = Some(states);
+    }
+    { shared.lock().unwrap().desired_running = true; }
+    let result = (|| -> Result<String, String> {
+        let a = ensure_core(shared)?;
+        let b = set_system_proxy(shared, true)?;
+        { shared.lock().unwrap().we_set_proxy = true; }
+        let c = set_terminal_env(shared, true);
+        Ok(format!("{}；{}；{}", a, b, c))
+    })();
+    if let Err(e) = &result {
+        { shared.lock().unwrap().desired_running = false; }
+        push_log(shared, &format!("level=error 打开系统代理失败：{}", e));
+    }
+    result
+}
+
+fn monitor_tun_learn(shared: &SharedState, conns: &[Value]) {
+    let mut changed = false;
+    {
+        let mut sh = shared.lock().unwrap();
+        if sh.state.get("tun").and_then(|v| v.as_bool()) != Some(true) { return; }
+        if sh.state.get("mode").and_then(|v| v.as_str()) != Some("rule") { return; }
+        let skip = ["Google Chrome","Chromium","Safari","Firefox","Microsoft Edge","mihomo","代理上网","畅行","ChangXing","ClashData","VueMiMo","VueClashMimo","VueClashMimoV2","Electron","Clash","WeChat","微信","QQ","DingTalk","钉钉","Feishu","飞书","kernel_task","launchd","mdnsresponder"];
+        let mut forced = sh.state.get("forcedProxyApps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let mut custom: Vec<Value> = sh.state.get("customRules").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for c in conns {
+            let host = c.get("metadata").and_then(|m| m.get("host")).and_then(|v| v.as_str()).unwrap_or("").to_lowercase().trim_end_matches('.').to_string();
+            let process = c.get("metadata").and_then(|m| m.get("process")).and_then(|v| v.as_str()).unwrap_or("")
+                .rsplit('/').next().unwrap_or("").to_string();
+            if host.is_empty() || process.is_empty() || skip.contains(&process.as_str()) || is_domestic_host(&host) { continue; }
+            if host.split('.').count() == 4 && host.split('.').all(|p| p.parse::<u8>().is_ok()) { continue; }
+            if host == "localhost" || host.ends_with(".local") { continue; }
+            let learn_app = ["whatsapp","gemini","google","anthropic","claude","openai","chatgpt"].iter().any(|k| process.to_lowercase().contains(k));
+            let chains: Vec<String> = c.get("chains").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+            if !learn_app && !chains.contains(&"DIRECT".to_string()) { continue; }
+            if forced.len() >= 500 || custom.len() >= 1000 { continue; }
+            if !forced.iter().any(|x| x.get("process").and_then(|v| v.as_str()) == Some(process.as_str())
+                && x.get("host").and_then(|v| v.as_str()) == Some(host.as_str())) {
+                forced.push(json!({"process": process, "host": host, "at": chrono::Utc::now().to_rfc3339()}));
+                changed = true;
+            }
+            if !custom.iter().any(|x| x.as_str() == Some(host.as_str())) {
+                custom.push(json!(host)); changed = true;
+            }
+        }
+        if changed {
+            if let Some(o) = sh.state.as_object_mut() {
+                o.insert("forcedProxyApps".into(), Value::Array(forced));
+                o.insert("customRules".into(), Value::Array(custom));
+            }
+            save_state(&sh.state);
+            sh.tun_learn_deadline = now_ms() + 3000; // 防抖 3 秒攒一批再重载
+        }
+    }
+    if changed { push_log(shared, "TUN 学习到新 App 域名，已记入持久规则（关 TUN 后保留）"); }
+}
+fn polling_loop(shared: SharedState) {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let quitting = shared.lock().unwrap().quitting;
+        if quitting { break; }
+        // TUN 学习防抖到期重载
+        let learn_due = {
+            let mut sh = shared.lock().unwrap();
+            if sh.tun_learn_deadline > 0 && now_ms() >= sh.tun_learn_deadline { sh.tun_learn_deadline = 0; true } else { false }
+        };
+        if learn_due && core_running(&shared) {
+            if write_config(&shared).is_ok() {
+                let _ = core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})));
+                push_log(&shared, "TUN 学到的规则已生效并持久保存（关 TUN 后只开系统代理也走代理）");
+            }
+        }
+        if !core_running(&shared) {
+            // 内核常驻：意外退出自动拉起（有订阅、非退出中）
+            let (has_sub, desired) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.desired_running) };
+            if has_sub {
+                if desired { push_log(&shared, "系统代理开着但内核不在，自动拉起内核"); }
+                match ensure_core(&shared) {
+                    Ok(_) => push_log(&shared, "内核已自动重启"),
+                    Err(e) => {
+                        let mut sh = shared.lock().unwrap();
+                        if !sh.poll_fail_logged { sh.poll_fail_logged = true; drop(sh); push_log(&shared, &format!("level=error 内核自动重启失败：{}", e)); }
+                    }
+                }
+            }
+            continue;
+        }
+        match core_api("GET", "/connections", None) {
+            Ok(c) => {
+                let now = now_ms();
+                let down_total = c.get("downloadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
+                let up_total = c.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
+                let conns = c.get("connections").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let payload = {
+                    let mut sh = shared.lock().unwrap();
+                    let (pu, pd, pt) = sh.last_totals;
+                    if pt > 0 {
+                        let dt = ((now - pt) as f64 / 1000.0).max(0.001);
+                        sh.speed = json!({
+                            "down": (down_total.saturating_sub(pd) as f64 / dt),
+                            "up": (up_total.saturating_sub(pu) as f64 / dt),
+                            "downTotal": down_total, "upTotal": up_total, "connections": conns.len()});
+                    }
+                    sh.last_totals = (up_total, down_total, now);
+                    record_traffic_sample(&mut sh, down_total);
+                    let snap = traffic_snapshot(&mut sh);
+                    if let (Some(sp), Some(sn)) = (sh.speed.as_object_mut(), snap.as_object()) {
+                        for (k, v) in sn { sp.insert(k.clone(), v.clone()); }
+                    }
+                    sh.poll_fail_logged = false;
+                    sh.speed.clone()
+                };
+                monitor_tun_learn(&shared, &conns);
+                if let Some(app) = shared.lock().unwrap().app.clone() {
+                    let _ = app.emit("traffic", payload.clone());
+                }
+            }
+            Err(e) => {
+                let mut sh = shared.lock().unwrap();
+                if !sh.poll_fail_logged {
+                    sh.poll_fail_logged = true; drop(sh);
+                    push_log(&shared, &format!("level=warning 流量轮询失败（内核接口没响应，恢复后自动继续）：{}", e));
+                }
+            }
+        }
+    }
+}
+fn watchdog_loop(shared: SharedState) {
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let (quitting, desired) = { let sh = shared.lock().unwrap(); (sh.quitting, sh.desired_running) };
+        if quitting { break; }
+        // 流量整点/午夜结算（内核没跑也结算、开机补算）
+        { let mut sh = shared.lock().unwrap(); load_traffic(&mut sh); finalize_traffic(&mut sh); save_traffic(&mut sh, false); }
+        if !desired { continue; }
+        let states = system_proxy_states(&shared);
+        let port = state_port(&shared);
+        let ours = states.as_array().map(|a| a.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| is_ours(x, port)).unwrap_or(false)))).unwrap_or(false);
+        if !ours {
+            // 系统代理只有一个：若现在指向别的软件（V1 的 44617 / Clash Verge 7897 等），
+            // 说明对方接管了，V2 不抢、不和对方看门狗打架；只有被关掉/清空才自动恢复自己的。
+            let (_, conflicts) = detect_conflict(&shared);
+            if !conflicts.is_empty() {
+                // 另一版/别的软件接管：让出、停自己内核，绝不抢回
+                { let mut sh = shared.lock().unwrap(); sh.desired_running = false; sh.we_set_proxy = false; }
+                set_terminal_env(&shared, false);
+                push_log(&shared, "系统代理已被其他软件接管，V2 让出并停止内核释放占用");
+                let tun_on = shared.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !tun_on { stop_core(&shared); }
+            } else if conflicts.is_empty() {
+                push_log(&shared, &format!("系统代理被关闭，自动恢复为 127.0.0.1:{}", port));
+                if set_system_proxy(&shared, true).is_ok() { shared.lock().unwrap().we_set_proxy = true; }
+            }
+        }
+    }
+}
+
+// ---- 订阅下载 / 测速 / 代理 IP / 硬件信息 ----
+fn fetch_subscription(url: &str) -> Result<(String, String), String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("clash-verge/v2.6.0")
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build().map_err(|e| e.to_string())?;
+    let mut resp = client.get(url).send().map_err(|e| format!("下载订阅失败：{}", e))?;
+    if !resp.status().is_success() { return Err(format!("下载订阅失败 HTTP {}", resp.status().as_u16())); }
+    let userinfo = resp.headers().get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        let n = resp.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 20 * 1024 * 1024 { return Err("订阅文件过大".into()); }
+    }
+    Ok((String::from_utf8_lossy(&buf).to_string(), userinfo))
+}
+fn download_sub(url: &str) -> Result<Value, String> {
+    let (text, userinfo) = fetch_subscription(url)?;
+    let doc = parse_yaml(&text);
+    let proxies = doc.as_ref().and_then(|d| d.get("proxies")).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    if proxies.is_empty() {
+        let t = text.trim();
+        if t.len() > 100 && t.chars().all(|c| c.is_ascii_alphanumeric() || "+/= \n\r\t".contains(c)) {
+            return Err("这是 base64 订阅格式，本软件只认 Clash YAML 格式（带 proxies: 节点列表）。在订阅站选 Clash 格式的链接再导入".into());
+        }
+        if ["vmess://","vless://","trojan://","ss://","hysteria2://","tuic://","anytls://"].iter().any(|p| t.lines().any(|l| l.starts_with(p))) {
+            return Err("这是节点链接列表格式，本软件只认 Clash YAML 格式（带 proxies: 节点列表）。在订阅站选 Clash 格式的链接再导入".into());
+        }
+        return Err("下载到了但里面没有 proxies 节点列表，订阅不是 Clash YAML 格式".into());
+    }
+    let mut info: HashMap<String, f64> = HashMap::new();
+    for kv in userinfo.split(';') {
+        if let Some((k, v)) = kv.split_once('=') {
+            info.insert(k.trim().to_string(), v.trim().parse().unwrap_or(0.0));
+        }
+    }
+    let expire = info.get("expire").copied().unwrap_or(0.0);
+    Ok(json!({"raw": text, "count": proxies.len(), "types": count_types(&proxies),
+      "updated": local_now().format("%Y/%m/%d %H:%M:%S").to_string(),
+      "used": info.get("upload").unwrap_or(&0.0) + info.get("download").unwrap_or(&0.0),
+      "total": info.get("total").copied().unwrap_or(0.0),
+      "expire": if expire > 0.0 { chrono::DateTime::from_timestamp(expire as i64, 0)
+          .map(|d| d.with_timezone(&chrono::Local).format("%Y/%m/%d").to_string()).unwrap_or_default() } else { String::new() }}))
+}
+// 国内 DNS 直接解析（避开 fake-ip），给直连测速做 resolve 覆盖
+fn dns_resolve_a(host: &str) -> Option<std::net::IpAddr> {
+    use std::net::UdpSocket;
+    for server in ["223.5.5.5:53", "119.29.29.29:53", "114.114.114.114:53"] {
+        let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+        sock.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+        let mut packet: Vec<u8> = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        for part in host.split('.') { packet.push(part.len() as u8); packet.extend_from_slice(part.as_bytes()); }
+        packet.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+        if sock.send_to(&packet, server).is_err() { continue; }
+        let mut buf = [0u8; 2048];
+        let n = match sock.recv(&mut buf) { Ok(n) => n, Err(_) => continue };
+        let data = &buf[..n];
+        if data.len() < 12 { continue; }
+        let qd = u16::from_be_bytes([data[4], data[5]]) as usize;
+        let an = u16::from_be_bytes([data[6], data[7]]) as usize;
+        let mut pos = 12usize;
+        let skip_name = |mut pos: usize, data: &[u8]| -> usize {
+            loop {
+                if pos >= data.len() { return pos; }
+                let len = data[pos] as usize;
+                if len == 0 { return pos + 1; }
+                if len & 0xC0 == 0xC0 { return pos + 2; }
+                pos += 1 + len;
+            }
+        };
+        for _ in 0..qd { pos = skip_name(pos, data) + 4; }
+        for _ in 0..an {
+            pos = skip_name(pos, data);
+            if pos + 10 > data.len() { break; }
+            let rtype = u16::from_be_bytes([data[pos], data[pos + 1]]);
+            let rdlen = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
+            let rdata = pos + 10;
+            if rtype == 1 && rdlen == 4 && rdata + 4 <= data.len() {
+                let ip = std::net::Ipv4Addr::new(data[rdata], data[rdata + 1], data[rdata + 2], data[rdata + 3]);
+                let s = ip.to_string();
+                let private = s.starts_with("198.18.") || s.starts_with("198.19.") || s.starts_with("10.")
+                    || s.starts_with("127.") || s.starts_with("192.168.")
+                    || (s.starts_with("172.") && s.split('.').nth(1).and_then(|x| x.parse::<u8>().ok()).map(|x| (16..=31).contains(&x)).unwrap_or(false));
+                if !private { return Some(std::net::IpAddr::V4(ip)); }
+            }
+            pos = rdata + rdlen;
+        }
+    }
+    None
+}
+fn download_test(shared: &SharedState, use_proxy: bool) -> Value {
+    let direct: Vec<&str> = vec![
+        "https://mirrors.aliyun.com/ubuntu-releases/24.04/ubuntu-24.04.5.1-desktop-amd64.iso",
+        "https://mirrors.cloud.tencent.com/ubuntu-releases/24.04/ubuntu-24.04.5.1-desktop-amd64.iso",
+        "https://issuepcdn.baidupcs.com/issue/netdisk/yunguanjia/BaiduNetdisk_8.2.1.102.exe",
+        "https://mirrors.aliyun.com/ubuntu-releases/24.04/ubuntu-24.04.4-desktop-amd64.iso",
+        "https://mirrors.cloud.tencent.com/ubuntu-releases/24.04/ubuntu-24.04.4-desktop-amd64.iso",
+        "https://dldir1.qq.com/qqfile/qq/PCQQ9.7.23/QQ9.7.23.29305.exe",
+        "https://issuecdn.baidupcs.com/issue/netdisk/MACguanjia/BaiduNetdisk_mac_4.11.0.dmg"];
+    let proxy_c: Vec<&str> = vec![
+        "https://speed.cloudflare.com/__down?bytes=52428800",
+        "https://cachefly.cachefly.net/100mb.test",
+        "https://speed.hetzner.de/100MB.bin",
+        "https://proof.ovh.net/files/100Mb.dat",
+        "https://speedtest.tele2.net/100MB.zip"];
+    let cands: Vec<String> = if use_proxy { proxy_c } else { direct }.iter().map(|s| s.to_string()).collect();
+    let port = state_port(shared);
+    let got = Arc::new(AtomicU64::new(0));
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let per_host = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
+    let deadline = Instant::now() + Duration::from_secs(if use_proxy { 15 } else { 12 });
+    let start = Instant::now();
+    let samples = Arc::new(Mutex::new(vec![(0.0f64, 0u64)]));
+    let n_conn = if use_proxy { 6 } else { 8 };
+    let mut handles = Vec::new();
+    for i in 0..n_conn {
+        let (got, errors, per_host, cands) = (got.clone(), errors.clone(), per_host.clone(), cands.clone());
+        handles.push(std::thread::spawn(move || {
+            let mut order: Vec<String> = cands.iter().skip(i % cands.len()).chain(cands.iter().take(i % cands.len())).cloned().collect();
+            let seg = i as u64;
+            while let Some(url) = order.first().cloned() {
+                if Instant::now() > deadline { return; }
+                let host = url.split('/').nth(2).unwrap_or("").to_string();
+                let mut builder = reqwest::blocking::Client::builder()
+                    .user_agent("Mozilla/5.0")
+                    .timeout(Duration::from_secs(6))
+                    .redirect(reqwest::redirect::Policy::limited(5));
+                if use_proxy {
+                    if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{}", port)) { builder = builder.proxy(px); }
+                } else {
+                    builder = builder.no_proxy();
+                    if let Some(ip) = dns_resolve_a(&host) {
+                        builder = builder.resolve(&host, std::net::SocketAddr::new(ip, 443));
+                    }
+                }
+                let client = match builder.build() { Ok(c) => c, Err(e) => { errors.lock().unwrap().push(format!("{} {}", host, e)); order.remove(0); continue; } };
+                let mut req = client.get(&url).header("Accept-Encoding", "identity");
+                if !use_proxy {
+                    req = req.header("Range", format!("bytes={}-{}", seg * 268435456, (seg + 1) * 268435456 - 1));
+                }
+                match req.send() {
+                    Ok(mut resp) => {
+                        if resp.status().as_u16() >= 400 {
+                            errors.lock().unwrap().push(format!("{} HTTP {}", host, resp.status().as_u16()));
+                            order.remove(0); continue;
+                        }
+                        let mut buf = [0u8; 65536];
+                        loop {
+                            if Instant::now() > deadline { return; }
+                            match resp.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    got.fetch_add(n as u64, Ordering::SeqCst);
+                                    *per_host.lock().unwrap().entry(host.clone()).or_insert(0) += n as u64;
+                                }
+                                Err(e) => { errors.lock().unwrap().push(format!("{} {}", host, e)); break; }
+                            }
+                        }
+                        return;
+                    }
+                    Err(e) => { errors.lock().unwrap().push(format!("{} {}", host, e)); order.remove(0); }
+                }
+            }
+        }));
+    }
+    // 采样峰值窗口（>=2 秒）
+    while handles.iter().any(|h| !h.is_finished()) && Instant::now() < deadline + Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(250));
+        samples.lock().unwrap().push((start.elapsed().as_secs_f64(), got.load(Ordering::SeqCst)));
+    }
+    for h in handles { let _ = h.join(); }
+    let total = got.load(Ordering::SeqCst);
+    let secs = start.elapsed().as_secs_f64().max(0.1);
+    let mut smp = samples.lock().unwrap().clone();
+    smp.push((secs, total));
+    let mut peak = total as f64 / secs;
+    for i in 0..smp.len() {
+        for j in i + 1..smp.len() {
+            let dt = smp[j].0 - smp[i].0;
+            if dt < 2.0 { continue; }
+            peak = peak.max((smp[j].1.saturating_sub(smp[i].1)) as f64 / dt);
+            break;
+        }
+    }
+    let ok = total > 256 * 1024;
+    let mut errs = errors.lock().unwrap().clone();
+    errs.sort(); errs.dedup();
+    let result = json!({"ok": ok, "err": if ok { String::new() } else if errs.is_empty() { "没下载到数据".into() } else { errs.join("；") },
+      "mbps": peak * 8.0 / 1e6, "kbs": peak / 1024.0, "mbs": peak / 1e6,
+      "avgMbs": total as f64 / secs / 1e6, "avgMbps": total as f64 * 8.0 / secs / 1e6});
+    let hosts: Vec<String> = { let mut v: Vec<_> = per_host.lock().unwrap().iter().map(|(h, b)| (h.clone(), *b)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1)); v.iter().map(|(h, b)| format!("{} {:.1}MB", h, *b as f64 / 1048576.0)).collect() };
+    push_log(shared, &format!("测速{}：峰值 {:.1} MB/s（{:.0} Mbps），全程平均 {:.1} MB/s（{:.0} Mbps），共 {:.1}MB / {:.1}s，端点分布 {}{}",
+        if use_proxy { "代理" } else { "公网直连" },
+        result["mbs"].as_f64().unwrap_or(0.0), result["mbps"].as_f64().unwrap_or(0.0),
+        result["avgMbs"].as_f64().unwrap_or(0.0), result["avgMbps"].as_f64().unwrap_or(0.0),
+        total as f64 / 1048576.0, secs, if hosts.is_empty() { "无".into() } else { hosts.join("、") },
+        if ok { String::new() } else { format!("，失败原因：{}", result["err"].as_str().unwrap_or("")) }));
+    result
+}
+
+fn proxy_get(url: &str, port: u16, hops: u8) -> Result<String, String> {
+    use std::net::TcpStream;
+    let host = url.split('/').nth(2).unwrap_or("").to_string();
+    let mut stream = TcpStream::connect_timeout(&format!("127.0.0.1:{}", port).parse().unwrap(), Duration::from_secs(8))
+        .map_err(|e| if e.kind() == std::io::ErrorKind::ConnectionRefused { "ECONNREFUSED".to_string() } else { format!("查代理IP连不上：{}", e) })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let req = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: VueClashMimoV2\r\nConnection: close\r\n\r\n", url, host);
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| format!("查代理IP超时（当前节点可能连不通）：{}", e))?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status: u16 = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    if (300..400).contains(&status) {
+        if hops >= 5 { return Err("查代理IP重定向太多次".into()); }
+        let loc = text.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.eq_ignore_ascii_case("location") { Some(v.trim().to_string()) } else { None }
+        }).ok_or("查代理IP重定向无地址")?;
+        let next = if loc.starts_with("http") { loc } else { format!("http://{}{}", host, loc) };
+        return proxy_get(&next, port, hops + 1);
+    }
+    if status != 200 { return Err(format!("HTTP {}", status)); }
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+    if text.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = String::new(); let mut rest = body;
+        loop {
+            let (size_line, after) = match rest.split_once("\r\n") { Some(x) => x, None => break };
+            let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+            if size == 0 { break; }
+            out.push_str(&after.chars().take(size).collect::<String>());
+            rest = &after[size.min(after.len())..];
+            rest = rest.strip_prefix("\r\n").unwrap_or(rest);
+        }
+        return Ok(out);
+    }
+    Ok(body.to_string())
+}
+fn norm_country(c: &str) -> String {
+    let map = [("US","United States"),("SG","Singapore"),("HK","Hong Kong"),("JP","Japan"),("TW","Taiwan"),("KR","Korea"),("GB","United Kingdom"),("UK","United Kingdom"),("DE","Germany"),("FR","France"),("CA","Canada"),("AU","Australia"),("NL","Netherlands"),("MY","Malaysia"),("TH","Thailand"),("VN","Vietnam"),("PH","Philippines"),("ID","Indonesia"),("IN","India"),("TR","Turkey"),("RU","Russia"),("CN","China")];
+    let up = c.trim().to_uppercase();
+    map.iter().find(|(k, _)| *k == up).map(|(_, v)| v.to_string()).unwrap_or_else(|| c.trim().to_string())
+}
+fn majority(vals: &[String]) -> String {
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for v in vals { if !v.is_empty() { *count.entry(v.as_str()).or_insert(0) += 1; } }
+    count.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(a.0.len().cmp(&b.0.len())))
+        .map(|(k, _)| k.to_string()).unwrap_or_default()
+}
+fn current_chain() -> Result<(String, String, String), String> {
+    let p = core_api("GET", "/proxies", None)?;
+    let proxies = p.get("proxies").cloned().unwrap_or(json!({}));
+    let mut n = proxies.get("PROXY").and_then(|g| g.get("now")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let group_now = n.clone();
+    let mut chain: Vec<String> = Vec::new();
+    for _ in 0..5 {
+        if n.is_empty() { break; }
+        chain.push(strip_sub_prefix(&n));
+        match proxies.get(&n).and_then(|g| g.get("now")).and_then(|v| v.as_str()) {
+            Some(next) if next != n => n = next.to_string(),
+            _ => break,
+        }
+    }
+    Ok((n, chain.join(" › "), group_now))
+}
+fn query_proxy_ip_once(port: u16) -> Result<Value, String> {
+    let ts = now_ms();
+    let urls = [
+        format!("http://ip-api.com/json/?fields=status,message,query,country,regionName,city,timezone,isp,org,as,asname,hosting&_={}", ts),
+        format!("http://ipinfo.io/json?_={}", ts),
+        format!("http://api.ipify.org/?format=json&_={}", ts),
+    ];
+    let mut handles = Vec::new();
+    for (i, url) in urls.into_iter().enumerate() {
+        handles.push(std::thread::spawn(move || -> Result<Value, String> {
+            let text = proxy_get(&url, port, 0)?;
+            let j: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            let g = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let parsed = match i {
+                0 => if g("status") == "success" { json!({"ip":g("query"),"country":norm_country(&g("country")),"region":g("regionName"),"city":g("city"),"timezone":g("timezone"),"isp":g("isp"),"org":g("org"),"asn":g("as"),"asname":g("asname"),"hosting":j.get("hosting").and_then(|v| v.as_bool()).unwrap_or(false)}) } else { Value::Null },
+                1 => if !g("ip").is_empty() { json!({"ip":g("ip"),"country":norm_country(&g("country")),"region":g("region"),"city":g("city"),"timezone":g("timezone"),"isp":g("org"),"org":g("org"),"asn":"","asname":"","hosting":false}) } else { Value::Null },
+                _ => if !g("ip").is_empty() { json!({"ip":g("ip"),"country":"","region":"","city":"","timezone":"","isp":"","org":"","asn":"","asname":"","hosting":false}) } else { Value::Null },
+            };
+            if parsed.is_null() { Err("查询站没返回".into()) } else { Ok(parsed) }
+        }));
+    }
+    let mut results: Vec<Value> = Vec::new();
+    let mut first_err = String::new();
+    for h in handles {
+        match h.join() {
+            Ok(Ok(v)) => {
+                let ip = v.get("ip").and_then(|x| x.as_str()).unwrap_or("");
+                if ip.split('.').count() == 4 && ip.split('.').all(|p| p.parse::<u8>().is_ok()) { results.push(v); }
+            }
+            Ok(Err(e)) => if first_err.is_empty() { first_err = e; },
+            Err(_) => if first_err.is_empty() { first_err = "查代理IP线程失败".into(); },
+        }
+    }
+    if results.is_empty() {
+        return Err(if first_err.is_empty() { "查代理IP失败（没查到 IPv4 出口）".into() } else { first_err });
+    }
+    let ip = majority(&results.iter().map(|r| r.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string()).collect::<Vec<_>>());
+    let same: Vec<Value> = results.into_iter().filter(|r| r.get("ip").and_then(|v| v.as_str()) == Some(ip.as_str())).collect();
+    let pick = |k: &str| {
+        let m = majority(&same.iter().map(|r| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()).collect::<Vec<_>>());
+        if !m.is_empty() { m } else { same.iter().find_map(|r| r.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string())).unwrap_or_default() }
+    };
+    let (isp, org, asn) = (pick("isp"), pick("org"), pick("asn"));
+    let isp_core = isp.to_lowercase().replace(", inc.", "").replace(" inc.", "").replace(", ltd.", "").replace(" ltd.", "").replace(", llc", "").trim().to_string();
+    let provider = if !asn.is_empty() && !isp.is_empty() && !asn.to_lowercase().contains(&isp_core) {
+        format!("{} · {}", asn, isp)
+    } else if !asn.is_empty() { asn.clone() } else if !isp.is_empty() { isp.clone() } else { org.clone() };
+    Ok(json!({"ip": ip, "country": pick("country"), "region": pick("region"), "city": pick("city"),
+      "timezone": pick("timezone"), "isp": isp, "org": org, "asn": asn, "asname": pick("asname"),
+      "provider": provider, "hosting": same.iter().any(|r| r.get("hosting").and_then(|v| v.as_bool()) == Some(true)),
+      "sources": same.len()}))
+}
+fn proxy_info(shared: &SharedState) -> Result<Value, String> {
+    if !core_running(shared) {
+        let e = "内核未运行（系统代理/TUN 未开），不为查 IP 启动内核占用另一版";
+        push_log(shared, &format!("level=error 查代理IP失败：{}", e));
+        let bw = shared.lock().unwrap().last_proxy_speed.clone();
+        return Ok(json!({"ok": false, "err": e, "bandwidth": bw}));
+    }
+    let port = shared.lock().unwrap().ip_check_port;
+    let mut info: Option<Value> = None;
+    let mut chain: Option<(String, String, String)> = None;
+    let mut last_err = String::new();
+    for _ in 0..2 {
+        match current_chain() {
+            Ok(before) => {
+                let queried = match query_proxy_ip_once(port) {
+                    Ok(v) => Ok(v),
+                    Err(e) if e == "ECONNREFUSED" => {
+                        // 专用入口没监听：重写配置热更新一次再查
+                        let _ = write_config(shared);
+                        let _ = core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})));
+                        std::thread::sleep(Duration::from_millis(600));
+                        query_proxy_ip_once(port)
+                    }
+                    Err(e) => Err(e),
+                };
+                match queried {
+                    Ok(v) => {
+                        match current_chain() {
+                            Ok(c) => {
+                                if c.0 == before.0 { info = Some(v); chain = Some(c); break; }
+                                info = None; // 查询期间节点变了，重查
+                            }
+                            Err(e) => { last_err = e; break; }
+                        }
+                    }
+                    Err(e) => { last_err = e; break; }
+                }
+            }
+            Err(e) => { last_err = e; break; }
+        }
+    }
+    let (info, chain) = match (info, chain) {
+        (Some(i), Some(c)) if i.get("ip").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) => (i, c),
+        _ => {
+            let msg = if last_err.is_empty() { "查代理IP失败，请重试".to_string() } else { last_err };
+            push_log(shared, &format!("level=error 查代理IP失败：{}", msg));
+            return Err(msg);
+        }
+    };
+    let delay = core_api("GET", &format!("/group/{}/delay?url={}&timeout=5000", url_encode(&chain.2), url_encode("http://www.gstatic.com/generate_204")), None)
+        .ok().and_then(|d| d.get(&chain.0).and_then(|v| v.as_u64())).unwrap_or(0);
+    push_log(shared, &format!("代理IP 经 {} -> {} {}（{}站一致）", chain.1,
+        info.get("ip").and_then(|v| v.as_str()).unwrap_or(""),
+        [info.get("city").and_then(|v| v.as_str()).unwrap_or(""), info.get("country").and_then(|v| v.as_str()).unwrap_or("")]
+            .iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", "),
+        info.get("sources").and_then(|v| v.as_u64()).unwrap_or(0)));
+    let bw = shared.lock().unwrap().last_proxy_speed.clone();
+    let mut out = info.as_object().cloned().unwrap_or_default();
+    out.insert("ok".into(), json!(true));
+    out.insert("node".into(), json!(chain.0));
+    out.insert("via".into(), json!(chain.1));
+    out.insert("delay".into(), json!(delay));
+    out.insert("bandwidth".into(), bw.unwrap_or(Value::Null));
+    Ok(Value::Object(out))
+}
+
+// ---- 硬件信息（macOS system_profiler）----
+fn phy_label(phy: &str) -> String {
+    let lower = phy.to_lowercase();
+    let gen = if lower.contains("802.11be") { "Wi-Fi 7" } else if lower.contains("802.11ax") { "Wi-Fi 6" }
+        else if lower.contains("802.11ac") { "Wi-Fi 5" } else if lower.contains("802.11n") { "Wi-Fi 4" } else { "" };
+    if phy.is_empty() { String::new() } else if gen.is_empty() { phy.to_string() } else { format!("{}（{}）", phy, gen) }
+}
+fn find_wifi(obj: &Value) -> Option<(Value, Value)> {
+    match obj {
+        Value::Object(o) => {
+            if let Some(cur) = o.get("spairport_current_network_information") {
+                return Some((obj.clone(), cur.clone()));
+            }
+            for v in o.values() { if let Some(r) = find_wifi(v) { return Some(r); } }
+            None
+        }
+        Value::Array(a) => { for v in a { if let Some(r) = find_wifi(v) { return Some(r); } } None }
+        _ => None,
+    }
+}
+fn parse_wifi(obj: &Value) -> Value {
+    let (iface, cur) = match find_wifi(obj) { Some(x) => x, None => return json!({"ok": false, "err": "Wi-Fi 未连接（可能在用网线）"}) };
+    let g = |o: &Value, k: &str| o.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let ch = g(&cur, "spairport_network_channel");
+    // "40 (5GHz, 80MHz)"
+    let (mut channel, mut band, mut width) = (String::new(), String::new(), String::new());
+    if let Some((num, rest)) = ch.split_once('(') {
+        channel = num.trim().to_string();
+        let rest = rest.trim_end_matches(')');
+        let mut parts = rest.split(',');
+        band = parts.next().unwrap_or("").trim().replace("2GHz", "2.4GHz");
+        width = parts.next().unwrap_or("").trim().to_string();
+    }
+    let sig_str = g(&cur, "spairport_signal_noise");
+    let nums: Vec<i64> = sig_str.split(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .filter(|s| !s.is_empty() && *s != "-").filter_map(|s| s.parse().ok()).collect();
+    let modes = { let m = g(&iface, "spairport_supported_phymodes"); if m.is_empty() { g(&iface, "spairport_caps") } else { m } };
+    let phy = g(&cur, "spairport_network_phymode");
+    json!({"ok": true, "ssid": g(&cur, "_name"), "iface": g(&iface, "_name"), "channel": channel,
+      "band": band, "width": width,
+      "signal": nums.first().copied(), "noise": nums.get(1).copied(),
+      "rate": cur.get("spairport_network_rate").and_then(|v| v.as_f64()).unwrap_or(0.0),
+      "phy": phy, "phyLabel": phy_label(&phy),
+      "card": g(&iface, "spairport_wireless_card_type"), "modes": modes,
+      "support7": modes.contains("802.11be") || phy.contains("802.11be"),
+      "security": g(&cur, "spairport_security_mode"),
+      "country": ({ let c = g(&iface, "spairport_wireless_country_code"); if c.is_empty() { g(&cur, "spairport_network_country_code") } else { c } })})
+}
+fn collect_objects(obj: &Value, pred: &dyn Fn(&Map<String, Value>) -> bool, out: &mut Vec<Value>) {
+    match obj {
+        Value::Object(o) => {
+            if pred(o) { out.push(obj.clone()); }
+            for v in o.values() { collect_objects(v, pred, out); }
+        }
+        Value::Array(a) => for v in a { collect_objects(v, pred, out); },
+        _ => {}
+    }
+}
+fn parse_ethernet(eth: &Value, net: &Value) -> Vec<Value> {
+    let mut nets: HashMap<String, Value> = HashMap::new();
+    let mut found = Vec::new();
+    collect_objects(net, &|o| o.contains_key("interface") && (o.contains_key("hardware") || o.contains_key("MAC")), &mut found);
+    for n in found {
+        if let Some(dev) = n.get("interface").and_then(|v| v.as_str()) {
+            nets.insert(dev.to_string(), json!({"name": n.get("_name").cloned().unwrap_or(json!("")),
+              "hardware": n.get("hardware").cloned().unwrap_or(json!("")),
+              "mac": n.get("MAC").cloned().unwrap_or(json!("")),
+              "ip": n.get("ip").and_then(|v| if v.is_array() { v.get(0).cloned() } else { Some(v.clone()) }).unwrap_or(json!(""))}));
+        }
+    }
+    let mut found = Vec::new();
+    collect_objects(eth, &|o| o.contains_key("spethernet_BSD_Device_Name") || o.contains_key("spethernet_Product"), &mut found);
+    let g = |o: &Value, k: &str| o.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut list: Vec<Value> = Vec::new();
+    for o in found {
+        let dev = g(&o, "spethernet_BSD_Device_Name");
+        if dev.is_empty() || list.iter().any(|x: &Value| x.get("dev").and_then(|v| v.as_str()) == Some(dev.as_str())) { continue; }
+        let net_info = nets.get(&dev).cloned().unwrap_or(json!({}));
+        list.push(json!({"dev": dev,
+          "name": ({ let n = g(&o, "_name"); if n.is_empty() { net_info.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string() } else { n } }),
+          "vendor": g(&o, "spethernet_Vendor"), "product": g(&o, "spethernet_Product"),
+          "driver": ({ let d = g(&o, "spethernet_Driver"); if d.is_empty() { g(&o, "spethernet_Driver_Version") } else { d } }),
+          "subtype": g(&o, "spethernet_MediaSubtype"), "options": g(&o, "spethernet_MediaOptions"),
+          "mac": ({ let m = g(&o, "spethernet_MAC_Address"); if m.is_empty() { net_info.get("mac").and_then(|v| v.as_str()).unwrap_or("").to_string() } else { m } }),
+          "ip": net_info.get("ip").cloned().unwrap_or(json!(""))}));
+    }
+    if list.is_empty() {
+        for (dev, n) in &nets {
+            let hw = n.get("hardware").and_then(|v| v.as_str()).unwrap_or("");
+            let name = n.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if hw.to_lowercase().contains("ethernet") || name.contains("有线") || name.to_lowercase().contains("ethernet") {
+                list.push(json!({"dev": dev, "name": name, "vendor": "", "product": "", "driver": "",
+                  "subtype": "", "options": "", "mac": n.get("mac").cloned().unwrap_or(json!("")),
+                  "ip": n.get("ip").cloned().unwrap_or(json!(""))}));
+            }
+        }
+    }
+    list.sort_by_key(|x| {
+        let s = format!("{}{}{}", x.get("subtype").and_then(|v| v.as_str()).unwrap_or(""),
+            x.get("product").and_then(|v| v.as_str()).unwrap_or(""),
+            x.get("options").and_then(|v| v.as_str()).unwrap_or(""));
+        let name = x.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        -((if s.contains("2500") || s.contains("2.5") { 2 } else { 0 })
+            + if name.to_lowercase().contains("ethernet") || name.contains("有线") { 1 } else { 0 })
+    });
+    list
+}
+fn parse_traffic(shared: &SharedState, text: &str) -> HashMap<String, Value> {
+    let mut raw: HashMap<String, (u64, u64)> = HashMap::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 10 || !f[0].starts_with("en") || !f[0][2..].chars().all(|c| c.is_ascii_digit()) { continue; }
+        let (down, up) = (f[6].parse::<u64>().unwrap_or(0), f[9].parse::<u64>().unwrap_or(0));
+        let e = raw.entry(f[0].to_string()).or_insert((0, 0));
+        if down + up > e.0 + e.1 { *e = (down, up); }
+    }
+    let now = now_ms();
+    let mut out = HashMap::new();
+    let mut sh = shared.lock().unwrap();
+    for (dev, (down, up)) in raw {
+        let (dr, ur) = match sh.traffic_prev.get(&dev) {
+            Some((pd, pu, pt)) if now > *pt => {
+                let dt = (now - pt) as f64 / 1000.0;
+                (down.saturating_sub(*pd) as f64 / dt, up.saturating_sub(*pu) as f64 / dt)
+            }
+            _ => (0.0, 0.0),
+        };
+        sh.traffic_prev.insert(dev.clone(), (down, up, now));
+        out.insert(dev, json!({"downTotal": down, "upTotal": up, "downRate": dr, "upRate": ur}));
+    }
+    out
+}
+fn network_info(shared: &SharedState, force: bool) -> Value {
+    if !cfg!(target_os = "macos") {
+        return json!({"wifi": {"ok": false, "err": "仅 macOS 显示硬件信息"}, "ethernet": []});
+    }
+    let base = {
+        let sh = shared.lock().unwrap();
+        match &sh.net_cache {
+            Some((t, v)) if !force && now_ms() - t <= 15000 => Some(v.clone()),
+            _ => None,
+        }
+    };
+    let base = match base {
+        Some(b) => b,
+        None => {
+            let air = run_cmd_timeout("/usr/sbin/system_profiler", &["SPAirPortDataType", "-json"], 15);
+            let eth = run_cmd_timeout("/usr/sbin/system_profiler", &["SPEthernetDataType", "-json"], 15);
+            let net = run_cmd_timeout("/usr/sbin/system_profiler", &["SPNetworkDataType", "-json"], 15);
+            let wifi = serde_json::from_str::<Value>(&air).map(|v| parse_wifi(&v))
+                .unwrap_or_else(|e| json!({"ok": false, "err": format!("读取 Wi-Fi 失败：{}", e)}));
+            let ethernet = parse_ethernet(
+                &serde_json::from_str(&eth).unwrap_or(json!({})),
+                &serde_json::from_str(&net).unwrap_or(json!({})));
+            let b = json!({"wifi": wifi, "ethernet": ethernet});
+            shared.lock().unwrap().net_cache = Some((now_ms(), b.clone()));
+            b
+        }
+    };
+    let traffic = parse_traffic(shared, &run_cmd_timeout("/usr/sbin/netstat", &["-ibn"], 5));
+    let ifconfig_ip = |dev: &str| -> (String, String, bool) {
+        let out = run_cmd_timeout("/sbin/ifconfig", &[dev], 5);
+        let media = out.lines().find_map(|l| l.trim().strip_prefix("media:")).map(|s| s.trim().to_string()).unwrap_or_default();
+        let ip = out.lines().find_map(|l| {
+            let t = l.trim();
+            t.strip_prefix("inet ").and_then(|r| r.split_whitespace().next()).map(|s| s.to_string())
+        }).unwrap_or_default();
+        (media, ip, out.contains("status: active"))
+    };
+    let mut eth_out: Vec<Value> = Vec::new();
+    for e in base.get("ethernet").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+        let dev = e.get("dev").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let (media, ip, active) = ifconfig_ip(&dev);
+        let mut o = e.as_object().cloned().unwrap_or_default();
+        o.insert("media".into(), json!(media));
+        o.insert("active".into(), json!(active));
+        if !ip.is_empty() { o.insert("ip".into(), json!(ip)); }
+        o.insert("traffic".into(), traffic.get(&dev).cloned().unwrap_or(Value::Null));
+        eth_out.push(Value::Object(o));
+    }
+    let mut wifi = base.get("wifi").cloned().unwrap_or(json!({}));
+    let iface = wifi.get("iface").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if let Some(o) = wifi.as_object_mut() {
+        let ip = if iface.is_empty() { String::new() } else { ifconfig_ip(&iface).1 };
+        o.insert("ip".into(), json!(ip));
+        o.insert("traffic".into(), traffic.get(&iface).cloned().unwrap_or(Value::Null));
+    }
+    json!({"wifi": wifi, "ethernet": eth_out})
+}
+
+// ---- 桥接分发：通道名/参数/返回与 Electron 版 IPC 一致 ----
+fn arg_str(arg: &Value) -> String { arg.as_str().unwrap_or("").to_string() }
+fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, String> {
+    match channel {
+        "client-error" => {
+            // 界面错误（invoke 失败/未捕获异常）回传后端，落 error.log + 日志页；截断防刷屏
+            let text = if let Some(t) = arg.as_str() { t.to_string() }
+                else { arg.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string() };
+            let text: String = text.chars().take(2000).collect();
+            if !text.trim().is_empty() { push_log(shared, &format!("level=error 界面错误：{}", text)); }
+            Ok(json!({"ok": true, "errorLog": error_log_file().to_string_lossy()}))
+        }
+        "network-info" => Ok(network_info(shared, arg.as_bool().unwrap_or(false))),
+        "wifi-info" => Ok(network_info(shared, arg.as_bool().unwrap_or(false)).get("wifi").cloned().unwrap_or(json!({}))),
+        "state" => {
+            let states = system_proxy_states(shared);
+            let port = state_port(shared);
+            let system_on = states.as_array().map(|a| a.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| is_ours(x, port)).unwrap_or(false)))).unwrap_or(false);
+            let running = core_running(shared);
+            let mut sh = shared.lock().unwrap();
+            let mut out = sh.state.as_object().cloned().unwrap_or_default();
+            out.insert("subscriptions".into(), Value::Array(subs(&sh.state).iter().map(sanitize_sub).collect()));
+            out.insert("subscription".into(), current_sub(&sh.state).map(|s| sanitize_sub(&s)).unwrap_or(Value::Null));
+            out.insert("running".into(), json!(system_on));
+            out.insert("systemProxyOn".into(), json!(system_on));
+            out.insert("coreRunning".into(), json!(running));
+            out.insert("coreStartedAt".into(), json!(sh.core_started_at));
+            out.insert("speed".into(), sh.speed.clone());
+            let snap = traffic_snapshot(&mut sh);
+            out.insert("traffic".into(), snap);
+            out.insert("paths".into(), json!({"dataDir": data_dir().to_string_lossy(),
+              "stateFile": state_file().to_string_lossy(), "configFile": config_file().to_string_lossy(),
+              "trafficLog": traffic_log_file().to_string_lossy(),
+              "coreLog": core_log_file().to_string_lossy(),
+              "errorLog": error_log_file().to_string_lossy()}));
+            Ok(Value::Object(out))
+        }
+        "import-sub" => {
+            let (url, name_in) = if let Some(s) = arg.as_str() { (s.to_string(), String::new()) }
+                else { (arg.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        arg.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string()) };
+            let url = url.trim().to_string();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err("链接不对，要以 http:// 或 https:// 开头".into());
+            }
+            let data = download_sub(&url)?;
+            let count = data.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+            let msg = {
+                let mut sh = shared.lock().unwrap();
+                let mut list = subs(&sh.state);
+                if let Some(exist) = list.iter_mut().find(|s| s.get("url").and_then(|v| v.as_str()) == Some(url.as_str())) {
+                    if let (Some(eo), Some(do_)) = (exist.as_object_mut(), data.as_object()) {
+                        for (k, v) in do_ { eo.insert(k.clone(), v.clone()); }
+                        if !name_in.is_empty() && !RESERVED.contains(&name_in.as_str()) {
+                            eo.insert("name".into(), json!(name_in));
+                        }
+                    }
+                    let name = exist.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if let Some(o) = sh.state.as_object_mut() { o.insert("subscriptions".into(), Value::Array(list)); }
+                    save_state(&sh.state);
+                    format!("订阅「{}」已更新，{} 个节点", name, count)
+                } else {
+                    let mut name = if name_in.is_empty() { format!("订阅{}", list.len() + 1) } else { name_in };
+                    if RESERVED.contains(&name.as_str()) { name.push_str("订阅"); }
+                    while list.iter().any(|s| s.get("name").and_then(|v| v.as_str()) == Some(name.as_str())) { name.push('·'); }
+                    let mut item = data.as_object().cloned().unwrap_or_default();
+                    item.insert("id".into(), json!(format!("sub-{}", now_ms())));
+                    item.insert("name".into(), json!(name.clone()));
+                    item.insert("url".into(), json!(url));
+                    let id = item.get("id").cloned();
+                    list.push(Value::Object(item));
+                    let total = list.len();
+                    if let Some(o) = sh.state.as_object_mut() {
+                        o.insert("subscriptions".into(), Value::Array(list));
+                        if o.get("currentSubId").map(|v| v.is_null()).unwrap_or(true) {
+                            o.insert("currentSubId".into(), id.unwrap_or(Value::Null));
+                        }
+                    }
+                    save_state(&sh.state);
+                    format!("已添加订阅「{}」，{} 个节点（共 {} 条订阅）", name, count, total)
+                }
+            };
+            reload_core(shared)?;
+            Ok(json!({"count": count, "msg": msg}))
+        }
+        "switch-sub" => {
+            let id = arg_str(arg);
+            let name = {
+                let mut sh = shared.lock().unwrap();
+                let s = subs(&sh.state).into_iter().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                    .ok_or("订阅不存在")?;
+                let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if let Some(o) = sh.state.as_object_mut() { o.insert("currentSubId".into(), json!(id)); }
+                save_state(&sh.state);
+                name
+            };
+            if core_running(shared) {
+                core_api("PUT", "/proxies/PROXY", Some(&json!({"name": name})))
+                    .map_err(|e| format!("切换订阅失败：内核里没有「{}」分组（节点可能全不支持），先刷新订阅。{}", name, e))?;
+            }
+            Ok(Value::Null)
+        }
+        "refresh-sub" => {
+            let id = arg_str(arg);
+            let (url, name) = {
+                let sh = shared.lock().unwrap();
+                let s = subs(&sh.state).into_iter().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                    .ok_or("订阅不存在")?;
+                (s.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                 s.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string())
+            };
+            let data = download_sub(&url)?;
+            let count = data.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+            {
+                let mut sh = shared.lock().unwrap();
+                let mut list = subs(&sh.state);
+                if let Some(s) = list.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                    if let (Some(so), Some(do_)) = (s.as_object_mut(), data.as_object()) {
+                        for (k, v) in do_ { so.insert(k.clone(), v.clone()); }
+                    }
+                }
+                if let Some(o) = sh.state.as_object_mut() { o.insert("subscriptions".into(), Value::Array(list)); }
+                save_state(&sh.state);
+            }
+            reload_core(shared)?;
+            Ok(json!(format!("订阅「{}」已刷新，{} 个节点", name, count)))
+        }
+        "delete-sub" => {
+            let id = arg_str(arg);
+            let (name, remaining) = {
+                let mut sh = shared.lock().unwrap();
+                let list = subs(&sh.state);
+                let s = list.iter().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                    .ok_or("订阅不存在")?.clone();
+                let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let list: Vec<Value> = list.into_iter().filter(|x| x.get("id").and_then(|v| v.as_str()) != Some(id.as_str())).collect();
+                let remaining = list.len();
+                if let Some(o) = sh.state.as_object_mut() {
+                    o.insert("subscriptions".into(), Value::Array(list.clone()));
+                    if o.get("currentSubId").and_then(|v| v.as_str()) == Some(id.as_str()) {
+                        o.insert("currentSubId".into(), list.first().and_then(|x| x.get("id")).cloned().unwrap_or(Value::Null));
+                    }
+                    if remaining == 0 { o.insert("tun".into(), json!(false)); }
+                }
+                save_state(&sh.state);
+                (name, remaining)
+            };
+            if remaining > 0 { reload_core(shared)?; }
+            else if core_running(shared) { stop_system_proxy_only(shared); stop_core(shared); }
+            Ok(json!(format!("订阅「{}」已删除，还剩 {} 条", name, remaining)))
+        }
+        "toggle" => Ok(json!(if arg.as_bool().unwrap_or(false) { start_all(shared, false)? } else { stop_system_proxy_only(shared) })),
+        "toggle-force" => Ok(json!(start_all(shared, true)?)),
+        "tun" => {
+            let on = arg.as_bool().unwrap_or(false);
+            if on { require_subscription(shared, "开启 TUN")?; }
+            let cur = shared.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
+            if on == cur && core_running(shared) {
+                return Ok(json!(if cur { "TUN 模式已开启" } else { "TUN 模式已关闭" }));
+            }
+            let (was_proxy, snap, prev_tun) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.prev_snapshot.clone(), cur) };
+            stop_core(shared);
+            { let mut sh = shared.lock().unwrap();
+              if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(on)); }
+              save_state(&sh.state); sh.prev_snapshot = snap; }
+            if on || was_proxy {
+                if let Err(e) = ensure_core(shared) {
+                    { let mut sh = shared.lock().unwrap();
+                      if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(prev_tun)); }
+                      save_state(&sh.state); }
+                    if prev_tun || was_proxy { let _ = ensure_core(shared); }
+                    return Err(e);
+                }
+            }
+            if was_proxy {
+                { shared.lock().unwrap().desired_running = true; }
+                set_system_proxy(shared, true)?;
+                { shared.lock().unwrap().we_set_proxy = true; }
+                set_terminal_env(shared, true);
+            }
+            let learned = shared.lock().unwrap().state.get("forcedProxyApps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            Ok(json!(if on { "TUN 已开启（临时接管，期间学到的 App 规则会持久保存）".to_string() }
+                else { format!("TUN 已关闭，学到的 {} 条 App 规则已保留，只开系统代理即可", learned) }))
+        }
+        "mode" => {
+            let mode = arg_str(arg);
+            if !["rule", "global", "direct"].contains(&mode.as_str()) { return Err(format!("模式不对：{}", mode)); }
+            { let mut sh = shared.lock().unwrap();
+              if let Some(o) = sh.state.as_object_mut() { o.insert("mode".into(), json!(mode)); }
+              save_state(&sh.state); }
+            if core_running(shared) {
+                if mode == "global" { let _ = core_api("PUT", "/proxies/GLOBAL", Some(&json!({"name": "PROXY"}))); }
+                core_api("PATCH", "/configs", Some(&json!({"mode": mode})))?;
+            }
+            Ok(json!(format!("模式：{}", match mode.as_str() { "rule" => "规则", "global" => "全局（全部走代理）", _ => "直连" })))
+        }
+        "proxies" => {
+            if core_running(shared) {
+                if let Ok(p) = core_api("GET", "/proxies", None) { return Ok(p); }
+            }
+            let sh = shared.lock().unwrap();
+            Ok(static_proxies(&sh.state))
+        }
+        "select-proxy" => {
+            let group = arg.get("group").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = arg.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            {
+                let mut sh = shared.lock().unwrap();
+                let list = subs(&sh.state);
+                if let Some(o) = sh.state.as_object_mut() {
+                    if group == "PROXY" {
+                        o.insert("selectedGroup".into(), json!(name));
+                        if let Some(s) = list.iter().find(|x| x.get("name").and_then(|v| v.as_str()) == Some(name.as_str())) {
+                            o.insert("currentSubId".into(), s.get("id").cloned().unwrap_or(Value::Null));
+                        }
+                    } else if list.iter().any(|x| x.get("name").and_then(|v| v.as_str()) == Some(group.as_str())) {
+                        o.insert("selectedGroup".into(), json!(group));
+                        o.insert("selectedNode".into(), json!(name));
+                        if let Some(s) = list.iter().find(|x| x.get("name").and_then(|v| v.as_str()) == Some(group.as_str())) {
+                            o.insert("currentSubId".into(), s.get("id").cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                }
+                save_state(&sh.state);
+            }
+            if core_running(shared) {
+                if group != "PROXY" && subs(&shared.lock().unwrap().state).iter().any(|x| x.get("name").and_then(|v| v.as_str()) == Some(group.as_str())) {
+                    let _ = core_api("PUT", "/proxies/PROXY", Some(&json!({"name": group})));
+                }
+                core_api("PUT", &format!("/proxies/{}", url_encode(&group)), Some(&json!({"name": name})))?;
+            }
+            Ok(Value::Null)
+        }
+        "delay" => {
+            ensure_core(shared)?;
+            let group = arg_str(arg);
+            let p = core_api("GET", "/proxies", None)?;
+            let proxies = p.get("proxies").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+            let names: Vec<String> = if group == "全部" {
+                proxies.values().filter(|x| x.get("all").is_none())
+                    .filter_map(|x| x.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                    .filter(|n| !["DIRECT", "REJECT"].contains(&n.as_str())).collect()
+            } else if let Some(all) = proxies.get(&group).and_then(|g| g.get("all")).and_then(|v| v.as_array()) {
+                all.iter().filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .filter(|n| proxies.get(n).map(|g| g.get("all").is_none()).unwrap_or(true)).collect()
+            } else if proxies.contains_key(&group) { vec![group] } else { Vec::new() };
+            let out = delay_all(names);
+            let (desired, tun_on) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
+            if !desired && !tun_on { stop_core(shared); } // 手动测速临时起内核，测完释放
+            Ok(out)
+        }
+        "select-node" => {
+            let name = arg_str(arg);
+            let p = if core_running(shared) {
+                core_api("GET", "/proxies", None).unwrap_or_else(|_| static_proxies(&shared.lock().unwrap().state))
+            } else { static_proxies(&shared.lock().unwrap().state) };
+            if ["全球智能", "香港智能", "AI专用"].contains(&name.as_str()) {
+                let gn = {
+                    let mut sh = shared.lock().unwrap();
+                    let sel = sh.state.get("selectedGroup").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let gn = if subs(&sh.state).iter().any(|x| x.get("name").and_then(|v| v.as_str()) == Some(sel.as_str())) { sel }
+                        else { current_sub(&sh.state).and_then(|s| s.get("name").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                            .unwrap_or_else(|| p.get("proxies").and_then(|x| x.get("PROXY")).and_then(|g| g.get("now")).and_then(|v| v.as_str()).unwrap_or("").to_string()) };
+                    if let Some(o) = sh.state.as_object_mut() {
+                        o.insert("selectedGroup".into(), json!(gn));
+                        o.insert("selectedNode".into(), json!(name));
+                    }
+                    save_state(&sh.state);
+                    gn
+                };
+                if core_running(shared) {
+                    core_api("PUT", &format!("/proxies/{}", url_encode(&gn)), Some(&json!({"name": name})))?;
+                    core_api("PUT", "/proxies/PROXY", Some(&json!({"name": gn})))?;
+                    core_api("PUT", "/proxies/GLOBAL", Some(&json!({"name": "PROXY"})))?;
+                }
+                return Ok(Value::Null);
+            }
+            let sub_names: Vec<String> = { let sh = shared.lock().unwrap();
+                subs(&sh.state).iter().filter_map(|s| s.get("name").and_then(|v| v.as_str()).map(|x| x.to_string())).collect() };
+            let grp = p.get("proxies").and_then(|v| v.as_object()).and_then(|proxies| {
+                proxies.values().find(|g| {
+                    let all: Vec<String> = g.get("all").and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+                    all.contains(&name) && g.get("name").and_then(|v| v.as_str()).map(|n| sub_names.contains(&n.to_string())).unwrap_or(false)
+                }).and_then(|g| g.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            }).ok_or("找不到这个节点所属的订阅分组")?;
+            {
+                let mut sh = shared.lock().unwrap();
+                let list = subs(&sh.state);
+                if let Some(o) = sh.state.as_object_mut() {
+                    o.insert("selectedGroup".into(), json!(grp));
+                    o.insert("selectedNode".into(), json!(name));
+                    if let Some(s) = list.iter().find(|x| x.get("name").and_then(|v| v.as_str()) == Some(grp.as_str())) {
+                        o.insert("currentSubId".into(), s.get("id").cloned().unwrap_or(Value::Null));
+                    }
+                }
+                save_state(&sh.state);
+            }
+            if core_running(shared) {
+                core_api("PUT", &format!("/proxies/{}", url_encode(&grp)), Some(&json!({"name": name})))?;
+                core_api("PUT", "/proxies/PROXY", Some(&json!({"name": grp})))?;
+                core_api("PUT", "/proxies/GLOBAL", Some(&json!({"name": "PROXY"})))?;
+            }
+            Ok(Value::Null)
+        }
+        "speedtest" => {
+            let direct = download_test(shared, false);
+            let proxy = if core_running(shared) { download_test(shared, true) } else { json!({"ok": false, "err": "先打开上网"}) };
+            if proxy.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                shared.lock().unwrap().last_proxy_speed = Some(proxy.clone());
+            }
+            Ok(json!({"direct": direct, "proxy": proxy}))
+        }
+        "copy-text" => { clipboard_write(&arg_str(arg))?; Ok(json!(true)) }
+        "read-clipboard" => Ok(json!(clipboard_read())),
+        "proxy-info" => proxy_info(shared),
+        "node-detail" => node_detail(shared, &arg_str(arg)),
+        "settings" => settings(shared, arg),
+        "geo-update" => { ensure_core(shared)?; core_api("POST", "/configs/geo", None)?; Ok(json!("GeoData 更新已触发")) }
+        "save-traffic-log" => {
+            let text = arg_str(arg);
+            let f = traffic_log_file();
+            if let Some(d) = f.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+            std::fs::write(&f, &text).map_err(|e| e.to_string())?;
+            Ok(json!({"size": text.len(), "msg": "traffic.log 已保存"}))
+        }
+        "read-traffic-log" => {
+            let f = traffic_log_file();
+            let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            Ok(json!({"size": size, "text": text}))
+        }
+        "traffic-log-size" => Ok(json!({"size": std::fs::metadata(traffic_log_file()).map(|m| m.len()).unwrap_or(0)})),
+        "open-log-dir" => { open_path(&data_dir()); Ok(json!("")) }
+        "hide-window" => {
+            if let Some(app) = shared.lock().unwrap().app.clone() {
+                if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); }
+            }
+            Ok(json!(true))
+        }
+        "rules-info" => {
+            let sh = shared.lock().unwrap();
+            let entries = build_rule_entries(&sh.state);
+            let (mut by_target, mut by_type, mut by_source) = (Map::new(), Map::new(), Map::new());
+            let mut rules = Vec::new();
+            for (i, (rule, source)) in entries.iter().enumerate() {
+                let p: Vec<&str> = rule.split(',').collect();
+                let ti = if p[p.len() - 1].eq_ignore_ascii_case("no-resolve") { p.len() - 2 } else { p.len() - 1 };
+                let target = p[ti].to_uppercase();
+                for (map, key) in [(&mut by_target, target.clone()), (&mut by_type, p[0].to_string()), (&mut by_source, source.clone())] {
+                    let c = map.get(&key).and_then(|v| v.as_u64()).unwrap_or(0);
+                    map.insert(key, json!(c + 1));
+                }
+                rules.push(json!({"index": i + 1, "rule": rule, "type": p[0],
+                  "payload": p[1..ti].join(","), "target": target, "source": source}));
+            }
+            Ok(json!({"total": rules.len(), "rules": rules, "byTarget": by_target, "byType": by_type,
+              "bySource": by_source, "custom": sh.state.get("customRules").cloned().unwrap_or(json!([])),
+              "subscription": by_source.get("订阅自带").cloned().unwrap_or(json!(0)),
+              "disabledCount": sh.state.get("disabledRules").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)}))
+        }
+        "add-rule" => {
+            let r = arg_str(arg).trim().to_string();
+            let norm = normalize_rule(&r).ok_or("格式不对，照这样写：DOMAIN-SUFFIX,example.com,PROXY")?;
+            {
+                let mut sh = shared.lock().unwrap();
+                let mut disabled: Vec<Value> = sh.state.get("disabledRules").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                disabled.retain(|x| x.as_str() != Some(norm.as_str()));
+                let mut custom: Vec<Value> = sh.state.get("customRules").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                if !custom.iter().any(|x| x.as_str() == Some(norm.as_str())) && !build_rules(&sh.state).contains(&norm) {
+                    custom.push(json!(norm));
+                }
+                if let Some(o) = sh.state.as_object_mut() {
+                    o.insert("disabledRules".into(), Value::Array(disabled));
+                    o.insert("customRules".into(), Value::Array(custom));
+                }
+                save_state(&sh.state);
+            }
+            let running = core_running(shared);
+            if running {
+                write_config(shared)?;
+                core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})))?;
+            }
+            push_log(shared, &format!("手动加规则：{}", norm));
+            Ok(json!(format!("已加规则 {}{}", norm, if running { "，已生效" } else { "，内核启动后生效" })))
+        }
+        "delete-rule" => {
+            let rule = arg_str(arg);
+            {
+                let mut sh = shared.lock().unwrap();
+                let mut custom: Vec<Value> = sh.state.get("customRules").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let mut disabled: Vec<Value> = sh.state.get("disabledRules").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                if custom.iter().any(|x| x.as_str() == Some(rule.as_str())) {
+                    custom.retain(|x| x.as_str() != Some(rule.as_str()));
+                } else if !disabled.iter().any(|x| x.as_str() == Some(rule.as_str())) {
+                    disabled.push(json!(rule));
+                }
+                if let Some(o) = sh.state.as_object_mut() {
+                    o.insert("customRules".into(), Value::Array(custom));
+                    o.insert("disabledRules".into(), Value::Array(disabled));
+                }
+                save_state(&sh.state);
+            }
+            if core_running(shared) {
+                write_config(shared)?;
+                core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})))?;
+            }
+            push_log(shared, &format!("删除规则：{}", rule));
+            Ok(json!(format!("已删规则 {}", rule)))
+        }
+        "restore-rules" => {
+            let n = { let mut sh = shared.lock().unwrap();
+                let n = sh.state.get("disabledRules").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                if let Some(o) = sh.state.as_object_mut() { o.insert("disabledRules".into(), json!([])); }
+                save_state(&sh.state); n };
+            if core_running(shared) {
+                write_config(shared)?;
+                core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})))?;
+            }
+            Ok(json!(format!("已恢复 {} 条被删的规则", n)))
+        }
+        "logs" => {
+            let f = core_log_file();
+            let mut lines: Vec<String> = Vec::new();
+            if let Ok(mut fh) = std::fs::File::open(&f) {
+                let size = fh.metadata().map(|m| m.len()).unwrap_or(0);
+                let len = size.min(1024 * 1024);
+                use std::io::{Seek, SeekFrom};
+                let _ = fh.seek(SeekFrom::Start(size - len));
+                let mut buf = vec![0u8; len as usize];
+                let _ = fh.read_exact(&mut buf);
+                lines = String::from_utf8_lossy(&buf).lines().filter(|l| !l.is_empty())
+                    .map(|s| s.to_string()).collect();
+                if lines.len() > 3000 { lines = lines.split_off(lines.len() - 3000); }
+            }
+            let mut counts = Map::new();
+            let logs: Vec<Value> = lines.iter().map(|line| {
+                let lv = log_level_of(line);
+                let c = counts.get(&lv).and_then(|v| v.as_u64()).unwrap_or(0);
+                counts.insert(lv.clone(), json!(c + 1));
+                json!({"level": lv, "line": line})
+            }).collect();
+            let log_level = shared.lock().unwrap().state.get("logLevel").cloned().unwrap_or(json!("warning"));
+            Ok(json!({"logs": logs, "counts": counts, "logLevel": log_level,
+              "errorLog": error_log_file().to_string_lossy(),
+              "errorLogSize": std::fs::metadata(error_log_file()).map(|m| m.len()).unwrap_or(0)}))
+        }
+        "get-global-extend" => {
+            let sh = shared.lock().unwrap();
+            let key = if arg_str(arg) == "script" { "globalScript" } else { "globalMerge" };
+            Ok(json!(sh.state.get(key).and_then(|v| v.as_str()).unwrap_or("")))
+        }
+        "save-global-extend" => {
+            let kind = arg.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let text = arg.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            { let mut sh = shared.lock().unwrap();
+              if let Some(o) = sh.state.as_object_mut() {
+                  o.insert(if kind == "script" { "globalScript".into() } else { "globalMerge".into() }, json!(text));
+              }
+              save_state(&sh.state); }
+            reload_core(shared)?;
+            Ok(json!("已保存"))
+        }
+        "clear-logs" => {
+            shared.lock().unwrap().logs.clear();
+            let _ = std::fs::write(core_log_file(), "");
+            Ok(json!("日志已清空"))
+        }
+        "reorder-subs" => {
+            let ids: Vec<String> = arg.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+            let mut sh = shared.lock().unwrap();
+            let mut list = subs(&sh.state);
+            list.sort_by_key(|s| ids.iter().position(|id| Some(id.as_str()) == s.get("id").and_then(|v| v.as_str())).unwrap_or(usize::MAX));
+            if let Some(o) = sh.state.as_object_mut() { o.insert("subscriptions".into(), Value::Array(list)); }
+            save_state(&sh.state);
+            Ok(json!("订阅顺序已保存"))
+        }
+        "rename-sub" => {
+            let id = arg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = arg.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() { return Err("名字不能为空".into()); }
+            if RESERVED.contains(&name.as_str()) { return Err("这个名字和内置分组（全球智能/香港智能/AI专用等）冲突，换一个".into()); }
+            {
+                let mut sh = shared.lock().unwrap();
+                let mut list = subs(&sh.state);
+                if list.iter().any(|x| x.get("id").and_then(|v| v.as_str()) != Some(id.as_str())
+                    && x.get("name").and_then(|v| v.as_str()) == Some(name.as_str())) {
+                    return Err("已有同名订阅".into());
+                }
+                let old_name = list.iter().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                    .ok_or("订阅不存在")?.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                for s in list.iter_mut() {
+                    if s.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
+                        if let Some(o) = s.as_object_mut() { o.insert("name".into(), json!(name)); }
+                    }
+                }
+                if let Some(o) = sh.state.as_object_mut() {
+                    o.insert("subscriptions".into(), Value::Array(list));
+                    if o.get("selectedGroup").and_then(|v| v.as_str()) == Some(old_name.as_str()) {
+                        o.insert("selectedGroup".into(), json!(name));
+                    }
+                    let prefix = format!("[{}] ", old_name);
+                    if let Some(node) = o.get("selectedNode").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                        if node.starts_with(&prefix) {
+                            o.insert("selectedNode".into(), json!(format!("[{}] {}", name, &node[prefix.len()..])));
+                        }
+                    }
+                }
+                save_state(&sh.state);
+            }
+            reload_core(shared)?;
+            Ok(Value::Null)
+        }
+        "get-sub-url" => {
+            let sh = shared.lock().unwrap();
+            Ok(json!(subs(&sh.state).into_iter().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(arg_str(arg).as_str()))
+                .and_then(|s| s.get("url").and_then(|v| v.as_str()).map(|x| x.to_string())).unwrap_or_default()))
+        }
+        "get-sub-profile" => {
+            let sh = shared.lock().unwrap();
+            Ok(json!(subs(&sh.state).into_iter().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(arg_str(arg).as_str()))
+                .and_then(|s| s.get("raw").and_then(|v| v.as_str()).map(|x| x.to_string())).unwrap_or_default()))
+        }
+        "save-sub-profile" => {
+            let id = arg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let text = arg.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let doc = parse_yaml(&text).ok_or("配置文件里没有 proxies 节点，没保存")?;
+            let proxies = doc.get("proxies").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            if proxies.is_empty() { return Err("配置文件里没有 proxies 节点，没保存".into()); }
+            {
+                let mut sh = shared.lock().unwrap();
+                let mut list = subs(&sh.state);
+                let s = list.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                    .ok_or("订阅不存在")?;
+                if let Some(o) = s.as_object_mut() {
+                    o.insert("raw".into(), json!(text));
+                    o.insert("count".into(), json!(proxies.len()));
+                    o.insert("types".into(), count_types(&proxies));
+                }
+                if let Some(o) = sh.state.as_object_mut() { o.insert("subscriptions".into(), Value::Array(list)); }
+                save_state(&sh.state);
+            }
+            reload_core(shared)?;
+            Ok(json!("订阅配置文件已保存并热更新"))
+        }
+        "get-kernel-config" => {
+            let sh = shared.lock().unwrap();
+            let mut infra = infra_config(&sh.state, sh.ip_check_port);
+            if let Some(m) = sh.state.get("globalMerge").and_then(|v| v.as_str()).and_then(parse_yaml) {
+                if let (Some(io), Some(mo)) = (infra.as_object_mut(), m.as_object()) {
+                    for (k, v) in mo {
+                        if !["proxies", "proxy-groups", "rules", "secret"].contains(&k.as_str()) {
+                            io.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(ov) = sh.state.get("kernelConfigOverride").and_then(|v| v.as_object()) {
+                if let Some(io) = infra.as_object_mut() {
+                    for (k, v) in ov { io.insert(k.clone(), v.clone()); }
+                }
+            }
+            Ok(json!(format!("# 内核基础设施配置：节点/分组/规则由订阅生成，不在此显示、不可在此修改\n{}", to_yaml(&infra))))
+        }
+        "save-kernel-config" => save_kernel_config(shared, &arg_str(arg)),
+        "version" => {
+            if core_running(shared) {
+                if let Ok(v) = core_api("GET", "/version", None) { return Ok(v); }
+            }
+            let has = { let sh = shared.lock().unwrap(); !subs(&sh.state).is_empty() };
+            Ok(json!({"version": if has { "内核启动中（打包 v1.19.35）" } else { "未导入订阅（打包 v1.19.35）" }}))
+        }
+        other => Err(format!("未知接口：{}", other)),
+    }
+}
+fn normalize_rule(r: &str) -> Option<String> {
+    let parts: Vec<&str> = r.split(',').map(|x| x.trim()).collect();
+    let types = ["DOMAIN","DOMAIN-SUFFIX","DOMAIN-KEYWORD","IP-CIDR","IP-CIDR6","GEOIP","GEOSITE","PROCESS-NAME","MATCH"];
+    if parts.len() < 2 || !types.contains(&parts[0].to_uppercase().as_str()) { return None; }
+    let ty = parts[0].to_uppercase();
+    if ty == "MATCH" {
+        if parts.len() != 2 || !["PROXY","DIRECT","REJECT"].contains(&parts[1].to_uppercase().as_str()) { return None; }
+        return Some(format!("MATCH,{}", parts[1].to_uppercase()));
+    }
+    if parts.len() < 3 || parts[1].is_empty() { return None; }
+    let target = parts[2].to_uppercase();
+    if !["PROXY","DIRECT","REJECT"].contains(&target.as_str()) { return None; }
+    let no_resolve = parts.len() > 3 && parts[3].eq_ignore_ascii_case("no-resolve");
+    if parts.len() > 4 || (parts.len() == 4 && !no_resolve) { return None; }
+    Some(format!("{},{},{}{}", ty, parts[1], target, if no_resolve { ",no-resolve" } else { "" }))
+}
+fn node_detail(shared: &SharedState, name: &str) -> Result<Value, String> {
+    let mut target = name.trim().to_string();
+    if core_running(shared) {
+        if let Ok(p) = core_api("GET", "/proxies", None) {
+            for _ in 0..5 {
+                match p.get("proxies").and_then(|x| x.get(&target)).and_then(|g| g.get("now")).and_then(|v| v.as_str()) {
+                    Some(n) if n != target => target = n.to_string(),
+                    _ => break,
+                }
+            }
+        }
+    }
+    let bare = strip_sub_prefix(&target);
+    let list = { let sh = shared.lock().unwrap(); subs(&sh.state) };
+    for sub in list {
+        let doc = match parse_subscription(&sub) { Some(d) => d, None => continue };
+        let n = doc.get("proxies").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+            .into_iter().find(|x| x.get("name").and_then(|v| v.as_str()).map(|s| s.trim()) == Some(bare.trim()));
+        let n = match n { Some(n) => n, None => continue };
+        let ty = normalize_type(n.get("type").and_then(|v| v.as_str()).unwrap_or(""));
+        let uuid = n.get("uuid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let reality = n.get("reality-opts").is_some() || n.get("reality").is_some();
+        let tls = n.get("tls").and_then(|v| v.as_bool()).unwrap_or(false)
+            || ["trojan", "hysteria2", "tuic", "anytls"].contains(&ty.as_str());
+        let cipher = n.get("cipher").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut enc: Vec<String> = Vec::new();
+        if reality { enc.push("Reality".into()); }
+        if n.get("flow").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) { enc.push("Vision".into()); }
+        if !cipher.is_empty() && cipher != "none" { enc.push(cipher.clone()); }
+        if enc.is_empty() {
+            enc.push(if ty == "wireguard" { "Noise".into() } else if tls { "TLS".into() }
+                else if ty == "vless" { "none（靠 TLS/Reality）".into() } else { "无".into() });
+        } else if tls && !reality && ty != "ss" { enc.push("TLS".into()); }
+        enc.dedup();
+        let (cred_label, cred_value) = if !uuid.is_empty() {
+            ("UUID", format!("{}…{}", &uuid[..4.min(uuid.len())], &uuid[uuid.len().saturating_sub(4)..]))
+        } else if n.get("password").is_some() { ("密码", "已设置（不显示）".into()) }
+        else if n.get("private-key").is_some() { ("私钥", "已设置（不显示）".into()) }
+        else if n.get("username").is_some() { ("账号", "已设置（不显示）".into()) }
+        else { ("凭据", "订阅里没写".into()) };
+        return Ok(json!({"server": n.get("server").cloned().unwrap_or(json!("")),
+          "port": n.get("port").cloned().unwrap_or(json!("")),
+          "type": n.get("type").and_then(|v| v.as_str()).unwrap_or("").to_uppercase(),
+          "cipher": cipher, "flow": n.get("flow").cloned().unwrap_or(json!("")),
+          "network": n.get("network").cloned().unwrap_or(json!("")),
+          "reality": reality, "tls": tls,
+          "udp": n.get("udp").and_then(|v| v.as_bool()).unwrap_or(true),
+          "encryption": enc.join(" · "), "credLabel": cred_label, "credValue": cred_value,
+          "uuidMasked": if uuid.is_empty() { String::new() } else { format!("{}…{}", &uuid[..4.min(uuid.len())], &uuid[uuid.len().saturating_sub(4)..]) }}));
+    }
+    push_log(shared, &format!("level=warning 节点详情没找到：{}（订阅原文里没有同名节点）", target));
+    Ok(Value::Null)
+}
+fn settings(shared: &SharedState, s: &Value) -> Result<Value, String> {
+    let mut port_changed = false;
+    let mut need_reload_config = false;
+    {
+        let mut sh = shared.lock().unwrap();
+        let mut st = sh.state.clone();
+        if let Some(o) = st.as_object_mut() {
+            if let Some(p) = s.get("port") {
+                if !p.is_null() && p.as_u64().unwrap_or(0) > 0 {
+                    let n = validate_port(p)?;
+                    port_changed = n as u64 != o.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                    o.insert("port".into(), json!(n));
+                }
+            }
+            if let Some(a) = s.get("autostart").and_then(|v| v.as_bool()) {
+                o.insert("autostart".into(), json!(a));
+                set_autostart(a);
+            }
+            if let Some(l) = s.get("logLevel").and_then(|v| v.as_str()) {
+                if ["debug","info","warning","error"].contains(&l) {
+                    o.insert("logLevel".into(), json!(l)); need_reload_config = true;
+                }
+            }
+            if let Some(a) = s.get("allowLan").and_then(|v| v.as_bool()) {
+                o.insert("allowLan".into(), json!(a)); need_reload_config = true;
+            }
+            if let Some(d) = s.get("dnsOverride").and_then(|v| v.as_str()) {
+                let d = d.trim();
+                let is_ip = d.split('.').count() == 4 && d.split('.').all(|p| p.parse::<u8>().is_ok());
+                if !d.is_empty() && !(d.starts_with("http://") || d.starts_with("https://") || is_ip) {
+                    return Err("DNS 要填 DoH 地址（https://…/dns-query）或 DNS 服务器 IP".into());
+                }
+                o.insert("dnsOverride".into(), json!(d)); need_reload_config = true;
+            }
+            if let Some(v) = s.get("ipv6").and_then(|v| v.as_bool()) {
+                o.insert("ipv6".into(), json!(v)); need_reload_config = true;
+            }
+        }
+        sh.state = st;
+        save_state(&sh.state);
+    }
+    if port_changed && core_running(shared) {
+        reload_core(shared)?;
+        if shared.lock().unwrap().desired_running {
+            set_system_proxy(shared, true)?;
+            { shared.lock().unwrap().we_set_proxy = true; }
+            set_terminal_env(shared, true);
+        }
+        return Ok(json!(format!("设置已保存，端口已切换到 {} 并生效", state_port(shared))));
+    }
+    if need_reload_config && core_running(shared) {
+        let _ = write_config(shared);
+        let _ = core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})));
+    }
+    Ok(json!("设置已保存"))
+}
+fn save_kernel_config(shared: &SharedState, text: &str) -> Result<Value, String> {
+    let doc = parse_yaml(text).filter(|v| v.is_object()).ok_or("YAML 格式不对，没保存")?;
+    let mut over = doc.as_object().cloned().unwrap_or_default();
+    for k in ["proxies", "proxy-groups", "rules", "proxy-providers", "rule-providers", "secret"] { over.remove(k); }
+    if let Some(p) = over.get("mixed-port").cloned() {
+        over.insert("mixed-port".into(), json!(validate_port(&p)?));
+    }
+    let (prev_port, prev_tun) = {
+        let mut sh = shared.lock().unwrap();
+        let prev_port = sh.state.get("port").and_then(|v| v.as_u64()).unwrap_or(MIXED_PORT as u64);
+        let prev_tun = sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(o) = sh.state.as_object_mut() {
+            o.insert("kernelConfigOverride".into(), Value::Object(over.clone()));
+            if let Some(p) = over.get("mixed-port").and_then(|v| v.as_u64()) { o.insert("port".into(), json!(p)); }
+            if let Some(t) = over.get("tun").and_then(|t| t.get("enable")).and_then(|v| v.as_bool()) { o.insert("tun".into(), json!(t)); }
+            if let Some(m) = over.get("mode").and_then(|v| v.as_str()) {
+                if ["rule","global","direct"].contains(&m) { o.insert("mode".into(), json!(m)); }
+            }
+            if let Some(a) = over.get("allow-lan").and_then(|v| v.as_bool()) { o.insert("allowLan".into(), json!(a)); }
+            if let Some(v) = over.get("ipv6").and_then(|v| v.as_bool()) { o.insert("ipv6".into(), json!(v)); }
+        }
+        save_state(&sh.state);
+        (prev_port, prev_tun)
+    };
+    let (new_port, new_tun) = { let sh = shared.lock().unwrap();
+        (sh.state.get("port").and_then(|v| v.as_u64()).unwrap_or(MIXED_PORT as u64),
+         sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
+    if core_running(shared) && (new_port != prev_port || new_tun != prev_tun) {
+        reload_core(shared)?;
+        if shared.lock().unwrap().desired_running {
+            set_system_proxy(shared, true)?;
+            { shared.lock().unwrap().we_set_proxy = true; }
+            set_terminal_env(shared, true);
+        }
+        push_log(shared, "内核配置文件已保存，端口/TUN 变化已重启内核生效");
+    } else if core_running(shared) {
+        write_config(shared)?;
+        core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})))?;
+        push_log(shared, "内核配置文件已保存并热更新");
+    } else {
+        let (has, active) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.desired_running || sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
+        if has && active {
+            if let Err(e) = ensure_core(shared) { push_log(shared, &format!("level=error 内核启动失败：{}", e)); }
+        }
+    }
+    Ok(json!("内核配置文件已保存并热更新（节点/分组/规则仍由订阅生成）"))
+}
+fn set_autostart(on: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let dir = home_dir().join("Library/LaunchAgents");
+        let plist = dir.join("com.guoyuan.vueclashmimo.v2.plist");
+        if on {
+            let _ = std::fs::create_dir_all(&dir);
+            let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let _ = std::fs::write(&plist, format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.guoyuan.vueclashmimo.v2</string><key>ProgramArguments</key><array><string>{}</string></array><key>RunAtLoad</key><true/></dict></plist>\n", exe));
+        } else {
+            let _ = std::fs::remove_file(&plist);
+        }
+    }
+}
+fn clipboard_write(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("pbcopy");
+    #[cfg(target_os = "linux")]
+    let mut cmd = Command::new("xclip");
+    #[cfg(target_os = "linux")]
+    cmd.args(["-selection", "clipboard"]);
+    #[cfg(target_os = "windows")]
+    let mut cmd = Command::new("clip");
+    let mut child = cmd.stdin(Stdio::piped()).spawn().map_err(|e| format!("复制失败：{}", e))?;
+    if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(text.as_bytes()); }
+    child.wait().map_err(|e| e.to_string())?;
+    Ok(())
+}
+fn clipboard_read() -> String {
+    #[cfg(target_os = "macos")]
+    { run_cmd("pbpaste", &[]).1 }
+    #[cfg(target_os = "linux")]
+    { run_cmd("xclip", &["-selection", "clipboard", "-o"]).1 }
+    #[cfg(target_os = "windows")]
+    { run_cmd("powershell", &["-command", "Get-Clipboard"]).1 }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    { String::new() }
+}
+fn open_path(path: &Path) {
+    #[cfg(target_os = "macos")]
+    { let _ = Command::new("open").arg(path).spawn(); }
+    #[cfg(target_os = "linux")]
+    { let _ = Command::new("xdg-open").arg(path).spawn(); }
+    #[cfg(target_os = "windows")]
+    { let _ = Command::new("explorer").arg(path).spawn(); }
+}
+
+
+// ---- 界面热更新（不用打包）----
+// Tauri 包内界面是编译时嵌进去的，改 App.vue 原本必须重新打包。热更新做法与 V1 一致：
+// Rust 起一个只绑 127.0.0.1:46619 的静态服务器托管桌面源码的 renderer-dist，
+// 窗口导航到 http://127.0.0.1:46619/ 加载界面；2 秒轮询 index.html 的 mtime+size，
+// 同步了新构建就自动刷新。改界面只需同步 renderer-dist 到 ~/Desktop/VueClashMimoV2/，
+// 不用打包、不用重启。Rust 后端改动仍需打包一次（这次打包后热更新才生效）。
+// 桌面源码不存在/服务器起不来时退回包内界面，不影响使用。IPC 权限由
+// capabilities/default.json 的 remote urls 放行这个本地 origin。
+fn hot_dist_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("VUECLASHMIMO_V2_RENDERER") { if !d.is_empty() { return PathBuf::from(d); } }
+    home_dir().join("Desktop").join("VueClashMimoV2").join("renderer-dist")
+}
+fn hot_sig(index: &Path) -> String {
+    // 按内容哈希判变化，不看 mtime：同步工具 touch/重写相同内容不触发整页重载（首页闪烁根源之一）
+    match std::fs::read(index) {
+        Ok(bytes) => {
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in &bytes { hash ^= *b as u64; hash = hash.wrapping_mul(0x100000001b3); }
+            format!("{}:{:016x}", bytes.len(), hash)
+        }
+        Err(_) => String::new(),
+    }
+}
+fn hot_mime(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        _ => "application/octet-stream",
+    }
+}
+// 把请求路径解析到 dist 目录内：解 %XX、拒绝 .. 穿越，目录落到 index.html
+fn hot_resolve(dist: &Path, raw_path: &str) -> Option<PathBuf> {
+    let path = raw_path.split(['?', '#']).next().unwrap_or("/");
+    let bytes = path.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else { decoded.push(bytes[i]); i += 1; }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    let mut out = dist.to_path_buf();
+    for part in decoded.split('/') {
+        if part.is_empty() || part == "." { continue; }
+        if part == ".." || part.contains('\\') { return None; }
+        out.push(part);
+    }
+    if out.is_dir() { out.push("index.html"); }
+    Some(out)
+}
+fn serve_hot_conn(mut stream: std::net::TcpStream, dist: &Path) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(match stream.try_clone() { Ok(s) => s, Err(_) => return });
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() { return; }
+    let mut host_ok = false;
+    loop {
+        let mut h = String::new();
+        match reader.read_line(&mut h) {
+            Ok(0) => break,
+            Ok(_) => {
+                let t = h.trim();
+                if t.is_empty() { break; }
+                if t.to_lowercase().starts_with("host:") {
+                    let v = t[5..].trim();
+                    host_ok = v == format!("127.0.0.1:{}", HOT_PORT) || v == format!("localhost:{}", HOT_PORT);
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let (method, raw_path) = if parts.len() >= 2 { (parts[0], parts[1]) } else { ("", "/") };
+    let reply = |stream: &mut std::net::TcpStream, code: &str, mime: &str, body: &[u8]| {
+        let head = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            code, mime, body.len());
+        let _ = stream.write_all(head.as_bytes());
+        if method != "HEAD" { let _ = stream.write_all(body); }
+        let _ = stream.flush();
+    };
+    if !host_ok { reply(&mut stream, "403 Forbidden", "text/plain", b"forbidden"); return; }
+    if method != "GET" && method != "HEAD" { reply(&mut stream, "405 Method Not Allowed", "text/plain", b"method"); return; }
+    match hot_resolve(dist, raw_path).and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
+        Some((f, body)) => reply(&mut stream, "200 OK", hot_mime(&f), &body),
+        None => reply(&mut stream, "404 Not Found", "text/plain", b"not found"),
+    }
+}
+fn start_hot_update(shared: &SharedState, app: &AppHandle) {
+    let dist = hot_dist_dir();
+    let index = dist.join("index.html");
+    if !index.is_file() {
+        push_log(shared, &format!("界面热更新：桌面源码 {} 不存在，使用包内界面（同步 renderer-dist 后重启即热更新）", index.display()));
+        return;
+    }
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", HOT_PORT)) {
+        Ok(l) => l,
+        Err(e) => {
+            push_log(shared, &format!("level=error 界面热更新服务器 127.0.0.1:{} 启动失败（{}），使用包内界面", HOT_PORT, e));
+            return;
+        }
+    };
+    let dist_srv = dist.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            if let Ok(stream) = conn {
+                let d = dist_srv.clone();
+                std::thread::spawn(move || serve_hot_conn(stream, &d));
+            }
+        }
+    });
+    let url = format!("http://127.0.0.1:{}/index.html", HOT_PORT);
+    if let Some(w) = app.get_webview_window("main") {
+        if let Ok(u) = tauri::Url::parse(&url) {
+            match w.navigate(u) {
+                Ok(()) => push_log(shared, &format!("界面热更新：已加载桌面源码 {}（改界面同步 renderer-dist 后自动刷新，不用打包）", dist.display())),
+                Err(e) => push_log(shared, &format!("level=error 界面热更新导航失败：{}，使用包内界面", e)),
+            }
+        }
+    }
+    // 轮询 index.html 变化（同步工具整文件替换，fs watch 易丢事件，2 秒轮询兜底，同 V1）
+    let shared_watch = shared.clone();
+    let app_watch = app.clone();
+    std::thread::spawn(move || {
+        let mut sig = hot_sig(&index);
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if shared_watch.lock().unwrap().quitting { return; }
+            let cur = hot_sig(&index);
+            if cur.is_empty() || cur == sig { continue; }
+            std::thread::sleep(Duration::from_millis(600)); // 等 assets 同步完再刷，避免刷到一半白屏
+            let cur2 = hot_sig(&index);
+            if cur2.is_empty() { continue; }
+            sig = cur2;
+            if let Some(w) = app_watch.get_webview_window("main") {
+                let u = format!("http://127.0.0.1:{}/index.html?hot={}", HOT_PORT, now_ms());
+                if let Ok(parsed) = tauri::Url::parse(&u) {
+                    if w.navigate(parsed).is_ok() {
+                        push_log(&shared_watch, "界面热更新：检测到新 renderer-dist，自动刷新界面（不用打包）");
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[tauri::command]
+async fn bridge(channel: String, arg: Value, state: State<'_, SharedState>) -> Result<Value, String> {
+    let shared = state.inner().clone();
+    let ch = channel.clone();
+    let shared_err = shared.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || dispatch(&shared, &channel, &arg))
+        .await.map_err(|e| e.to_string())?;
+    if let Err(e) = &result {
+        // 后端通道失败写 error.log（同错 60 秒去重）；CONFLICT 是接管确认的正常流程，不算错误
+        if ch != "client-error" && !e.starts_with("CONFLICT:") {
+            push_log(&shared_err, &format!("level=error 通道 {} 失败：{}", ch, e));
+        }
+    }
+    result
+}
+
+pub fn run() {
+    let (state, recovered) = load_state_recover();
+    let shared: SharedState = Arc::new(Mutex::new(Shared {
+        state, logs: Vec::new(), core: None, core_pid: 0, core_started_at: 0,
+        core_elevated: false, core_stopping: false, quitting: false,
+        desired_running: false, we_set_proxy: false, prev_snapshot: None,
+        ip_check_port: IP_CHECK_START, last_totals: (0, 0, 0), speed: json!({}),
+        last_proxy_speed: None, traffic: None, traffic_dirty: false, traffic_saved_at: 0,
+        poll_fail_logged: false, last_callback_alert_at: 0, node_switch_at: 0,
+        node_switching: false, log_write_count: 0, app: None, net_cache: None,
+        traffic_prev: HashMap::new(), proxy_cache: None, recovered_from: recovered,
+        last_unsupported_key: String::new(), tun_learn_deadline: 0,
+        last_error_log_key: String::new(), last_error_log_at: 0,
+    }));
+    let shared_setup = shared.clone();
+    let shared_event = shared.clone();
+    let shared_run = shared.clone();
+    tauri::Builder::default()
+        .manage(shared)
+        .invoke_handler(tauri::generate_handler![bridge])
+        .setup(move |app| {
+            shared_setup.lock().unwrap().app = Some(app.handle().clone());
+            start_hot_update(&shared_setup, app.handle());
+            { let mut sh = shared_setup.lock().unwrap(); load_traffic(&mut sh); finalize_traffic(&mut sh); }
+            let s1 = shared_setup.clone();
+            std::thread::spawn(move || polling_loop(s1));
+            let s2 = shared_setup.clone();
+            std::thread::spawn(move || watchdog_loop(s2));
+            let (recovered, has_sub, n_sub) = { let sh = shared_setup.lock().unwrap();
+                (sh.recovered_from.clone(), !subs(&sh.state).is_empty(), subs(&sh.state).len()) };
+            let s3 = shared_setup.clone();
+            std::thread::spawn(move || {
+                if !recovered.is_empty() {
+                    push_log(&s3, &format!("首次启动只从 V1 复制了订阅 URL：{}，共 {} 条；V2 独立数据目录 {}，节点由 V2 自己下载，之后两版互不影响",
+                        recovered.join("、"), n_sub, data_dir().display()));
+                }
+                if has_sub {
+                    if !recovered.is_empty() {
+                    // 只复制了 URL：V2 自己下载节点写入自己的 state，不用 V1 的 raw
+                    let urls: Vec<(String,String)> = { let sh = s3.lock().unwrap(); subs(&sh.state).iter().filter_map(|s| Some((s.get("id")?.as_str()?.to_string(), s.get("url")?.as_str()?.to_string()))).collect() };
+                    for (id, url) in urls {
+                        match download_sub(&url) {
+                            Ok(data) => { let mut sh = s3.lock().unwrap(); if let Some(list) = sh.state.get_mut("subscriptions").and_then(|v| v.as_array_mut()) { for s in list.iter_mut() { if s.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) { if let (Some(o), Some(d)) = (s.as_object_mut(), data.as_object()) { for (k,v) in d { o.insert(k.clone(), v.clone()); } } } } } save_state(&sh.state); push_log(&s3, "V2 已用复制的订阅 URL 自己下载节点"); }
+                            Err(e) => push_log(&s3, &format!("level=error V2 用复制的 URL 下载订阅失败（URL 已保留，点更新重试）：{}", e)),
+                        }
+                    }
+                }
+                let states = system_proxy_states(&s3);
+                    let port = state_port(&s3);
+                    let ours = states.as_array().map(|a| a.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| is_ours(x, port)).unwrap_or(false)))).unwrap_or(false);
+                    let tun_on = s3.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if ours || tun_on {
+                        if ours { let mut sh = s3.lock().unwrap(); sh.desired_running = true; sh.we_set_proxy = true; }
+                        match ensure_core(&s3) {
+                            Ok(m) => push_log(&s3, &format!("{}（系统代理/TUN 已开，启动恢复内核）", m)),
+                            Err(e) => push_log(&s3, &format!("level=error 内核自动启动失败：{}", e)),
+                        }
+                    } else {
+                        push_log(&s3, "V2 闲置：系统代理未开、TUN 未开，不启动内核，不占用另一版；点开系统代理时才起内核");
+                    }
+                } else {
+                    push_log(&s3, "level=error 打开软件未找到订阅：V1 旧目录也没有可复制的订阅，系统代理/TUN 已禁止打开，先到「订阅」页导入");
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let quitting = shared_event.lock().unwrap().quitting;
+                if cfg!(target_os = "macos") && !quitting {
+                    // 点 X：不销毁，通知界面播收起动画后 hide，内核常驻；Dock 点击恢复
+                    api.prevent_close();
+                    let _ = window.emit("close-requested", json!({}));
+                } else {
+                    cleanup(&shared_event);
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("VueClashMimo V2 启动失败")
+        .run(move |app_handle, event| {
+            match event {
+                tauri::RunEvent::ExitRequested { .. } => {
+                    cleanup(&shared_run);
+                }
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => {
+                    if let Some(w) = app_handle.get_webview_window("main") {
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                }
+                _ => {}
+            }
+        });
+}
+fn cleanup(shared: &SharedState) {
+    {
+        let mut sh = shared.lock().unwrap();
+        if sh.quitting { return; }
+        sh.quitting = true;
+        finalize_traffic(&mut sh);
+        save_traffic(&mut sh, true);
+    }
+    // 清理最多等 4 秒
+    let shared2 = shared.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        stop_system_proxy_only(&shared2);
+        stop_core(&shared2);
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(4));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn port_validation() {
+        assert_eq!(validate_port(&json!(45617)).unwrap(), 45617);
+        assert!(validate_port(&json!(44617)).is_err());
+        assert!(validate_port(&json!(19091)).is_err());
+        assert!(validate_port(&json!(1054)).is_err());
+        assert!(validate_port(&json!(45618)).is_err());
+        assert!(validate_port(&json!(46619)).is_err()); // 热更新端口不许设成混合端口
+        assert!(validate_port(&json!(7897)).is_err());
+        assert!(validate_port(&json!(80)).is_err());
+        assert!(validate_port(&json!(70000)).is_err());
+    }
+
+    #[test]
+    fn hot_resolve_path() {
+        let dist = Path::new("/tmp/dist");
+        assert_eq!(hot_resolve(dist, "/").unwrap(), Path::new("/tmp/dist/index.html"));
+        assert_eq!(hot_resolve(dist, "/assets/index-abc.js?v=1").unwrap(), Path::new("/tmp/dist/assets/index-abc.js"));
+        assert!(hot_resolve(dist, "/../state.json").is_none());
+        assert!(hot_resolve(dist, "/%2e%2e/state.json").is_none());
+        assert_eq!(hot_mime(Path::new("a.js")), "text/javascript; charset=utf-8");
+    }
+    #[test]
+    fn node_region() {
+        assert!(is_us_node("[JHelp] 美国硅谷 08"));
+        assert!(!is_us_node("[JHelp] 日本东京 01"));
+        assert!(is_hk_node("[JHelp] 香港 04"));
+    }
+    #[test]
+    fn rule_normalize() {
+        assert_eq!(normalize_rule("DOMAIN-SUFFIX,example.com,PROXY").unwrap(), "DOMAIN-SUFFIX,example.com,PROXY");
+        assert_eq!(normalize_rule("match,direct").unwrap(), "MATCH,DIRECT");
+        assert!(normalize_rule("FOO,x,PROXY").is_none());
+    }
+    #[test]
+    fn majority_pick() {
+        assert_eq!(majority(&["a".into(), "b".into(), "a".into()]), "a");
+    }
+    #[test]
+    fn config_groups() {
+        let mut state = default_state();
+        state["subscriptions"] = json!([{"id":"s1","name":"JHelp","raw":"proxies:\n  - name: 美国01\n    type: vless\n    server: a.com\n    port: 443\n    uuid: u1\n  - name: 香港01\n    type: shadowsocks\n    server: b.com\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n  - MATCH,PROXY\n"}]);
+        let shared: SharedState = Arc::new(Mutex::new(Shared {
+            state, logs: vec![], core: None, core_pid: 0, core_started_at: 0, core_elevated: false,
+            core_stopping: false, quitting: false, desired_running: false, we_set_proxy: false,
+            prev_snapshot: None, ip_check_port: IP_CHECK_START, last_totals: (0,0,0), speed: json!({}),
+            last_proxy_speed: None, traffic: None, traffic_dirty: false, traffic_saved_at: 0,
+            poll_fail_logged: false, last_callback_alert_at: 0, node_switch_at: 0, node_switching: false,
+            log_write_count: 0, app: None, net_cache: None, traffic_prev: HashMap::new(),
+            proxy_cache: None, recovered_from: vec![], last_unsupported_key: String::new(), tun_learn_deadline: 0,
+        last_error_log_key: String::new(), last_error_log_at: 0,
+        }));
+        let cfg = build_config(&shared).unwrap();
+        let groups = cfg["proxy-groups"].as_array().unwrap();
+        assert_eq!(groups[0]["name"], "GLOBAL");
+        assert_eq!(groups[1]["name"], "PROXY");
+        assert!(groups.iter().any(|g| g["name"] == "全球智能" && g["type"] == "select"));
+        assert_eq!(cfg["proxies"][1]["type"], "ss");
+        assert_eq!(cfg["mixed-port"], 45617);
+        assert_eq!(cfg["external-controller"], "127.0.0.1:19091");
+        assert_eq!(cfg["dns"]["listen"], "127.0.0.1:1054");
+        let rules = cfg["rules"].as_array().unwrap();
+        assert_eq!(rules.last().unwrap(), "MATCH,PROXY");
+    }
+}
