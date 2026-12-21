@@ -78,3 +78,6 @@
 - 验证：前端 npm run build 通过；cargo check --target aarch64-apple-darwin --all-targets exit=0、0 warning（假 cc+内核占位，查完删除）。真机需打包一次（build.rs/capability/Rust 都是后端），之后界面热更新；真机首页不闪、error.log 有内容待确认。
 
 - 2026-12-21 内核占用/红框：V2 打开软件不再自动起内核（系统代理/TUN 都关时闲置零占用），关系统代理且 TUN 关时停内核释放；V1 接管时 V2 看门狗让出并停内核；点开 V2 且系统代理原指 V1(44617) 直接接管不弹确认不失败。首页红色错误框删除，错误只追加 V2 独立 logs/error.log。首次启动只从 V1 复制订阅 URL（不复制 raw/名称/设置/日志），V2 自己下载节点；工程/数据/日志/端口/localStorage 与 V1 全分开。
+
+## 2026-12-21 版本号/检查更新/DMG
+- 此前有版本号但界面不显示、无检查更新、V2 只打 .app 无 DMG。现界面显示 v2.0.0，手动检查更新查 `guoyuan96/VueClashMimoV2` Releases（私有/无 Release 时 404 如实提示），DMG 配置补齐。单测补版本号比对与 404/新版/最新版判定（假 fetch）。
