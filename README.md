@@ -19,7 +19,7 @@ Tauri 2 + Rust + Vue 3 重做版。界面与 Electron 版（VueClashMimo）完�
 - 下载流量统计：今日/昨日/本小时/内核累计，波形带速度刻度，每小时追加 traffic.log，
   凌晨汇总昨日全天；打开日志可修改保存（行号+高亮）。
 - 系统代理冲突检测与接管确认、接管前快照还原、5 秒守护、终端环境变量注入。
-- TUN 临时接管学规则（WhatsApp/Gemini 桌面 App），关 TUN 后规则保留。
+- TUN 临时接管学规则：应用不走系统代理时打开强制接管，期间记录 WhatsApp/Gemini 等应用访问的国外域名，自动写 PROCESS-NAME＋域名强制代理规则并生效；关 TUN 先学完最后一波连接，再自动恢复系统代理（开 TUN 前没开也恢复打开），之后走系统代理命中规则。
 - 延迟浅色配色、Timeout/>500ms 节点隐藏、手动全部测试临时显示。
 - 点 X 收起动画后隐藏（内核常驻），点 Dock 恢复；Cmd+Q 退出清理（还原系统代理、停内核）。
 - 与 V1 完全分开：V2 独立数据目录 `~/Library/Application Support/VueClashMimoV2`，
@@ -109,3 +109,37 @@ V2 独立：工程 ~/Desktop/VueClashMimoV2、数据 ~/Library/Application Suppo
 - 「检查更新」手动触发：查 GitHub 仓库 `guoyuan96/VueClashMimoV2` 的 Releases 最新版并比对版本号；有新版显示「打开下载」下 DMG 手动安装。仓库私有/未发 Release 时接口 404，界面如实提示未找到公开版本，不假装最新。不自动下载安装（未签名自动更新会被 Gatekeeper 拦）。
 - DMG：Tauri bundle targets 已含 app+dmg，`npm run pack` 在 `src-tauri/target/release/bundle/dmg/` 生成 DMG。
 - 发版流程：改代码 → `npm test` 全过 → 升版本号 → 打包真机验证 → 推 GitHub → 打 tag 发 Release 并上传 DMG。
+
+## 2026-12-21 启动自检 + 渲染测试 + 全局错误弹框
+- `npm run test:render`：先 `npm run build`，再借同目录 `../proxy-app`（找不到依次 CameraTool/DJIMicTool/QzoneTool，或 `$ELECTRON_BIN`）的 Electron 真加载 `renderer-dist/index.html` 真挂载 Vue，断言 DOM 含 ClashMimoV2/系统代理/当前节点、启动自检 ok、无 ReferenceError 类致命控制台错误、无全局错误弹框。V2 自身是 Tauri、不新增 Electron 依赖；借 Electron 加载时无 Tauri bridge，bridge 业务错误容忍（只计数），界面照常渲染不空白才算过。Linux 无桌面时自动用 xvfb-run。改界面交付前固定跑 `npm test` + `npm run test:render`，build 过不等于界面能打开。
+- 启动自检（src/main.js）：mount 后下一帧查 #app 是否真有内容且含 ClashMimoV2，结果挂 `window.__CLASHMIMO_V2_SELF_CHECK__`；空白判定为全局错误。
+- 全局错误弹框：mount try/catch、Vue `app.config.errorHandler`、window error/unhandledrejection、启动自检失败 → DOM 弹框显示真错误（可关闭、同错 60 秒只弹一次）+ 回传 client-error 追加写 error.log。业务错误（bridge 通道失败、订阅/内核/代理 IP 等）仍只写 error.log、不弹框、不恢复首页红错误框。
+- 本次只改界面（src/main.js）+ 测试脚本 + package.json 的 test:render，Rust 未改：已装的 V2 靠热更新同步 renderer-dist 即可；但此前空白修复本身还需用户重新打包一次（包内旧界面仍是空白版），打包后后续界面改动继续热更新。
+
+## 2026-12-21 节点隐藏规则纠正 + 单实例锁
+- 节点隐藏条件：只有系统代理/TUN 开启、且本轮测速后，Timeout / >500ms 慢节点才隐藏；
+  代理/TUN 关闭时全部节点显示不隐藏（哪怕历史测过 Timeout 或慢）。开代理/TUN 后自动测全部节点，测完才隐藏。
+- 节点页显示已隐藏数（搜索行全页合计 + 每组分组头：已隐藏 X 个（Timeout A · >500ms B），
+  可用+Timeout+慢=总数对得上）；全被隐藏时显示原因和恢复办法，不再订阅有节点、节点页一片空白。
+- 内核未起/端口冲突测速失败不记 Timeout：后端先查混合/控制/DNS 端口占用并报明冲突端口，
+  测速传输失败/内核无响应直接报真实错误写 error.log，失败节点不进结果表，
+  界面不写 delay、不记 Timeout 计数、不隐藏；只有内核明确回测速失败才算真 Timeout。
+- 单实例锁：离线 Cargo 缓存里没有 tauri-plugin-single-instance，用 std 等价实现不新增依赖——
+  主实例绑 127.0.0.1:46620 监听聚焦请求，第二次启动握手后聚焦已有窗口并退出，
+  不建第二个窗口/内核抢端口；46620 被无关软件占用且握手对不上时写 error.log 后无锁继续启动。
+  46620 已加入混合端口禁用名单。V1/V2 订阅 URL 相同不变。
+- 本次改了 Rust 后端（单实例/测速分类/端口预检），需重新打包一次才进已装 App；界面部分热更新。
+  不打包 DMG（按本次要求）。
+
+- 2026-12-21：修复内核运行后节点页变空——chunked 响应改为按字节解码（中文节点名不再错位），`/proxies` 回包异常时记 error.log 并回静态节点兜底，界面不清空已有分组。需打包一次生效。
+
+- 2026-12-21 V1 数据目录统一为 `~/Library/Application Support/VueClashMimo/state.json`（单层）后，V2 首次启动种子读取先查各旧名直接 state.json、再兜底旧双层 `<旧名>/proxy-app/state.json`，仍只复制订阅 URL。Rust 改动需打包一次；本机无 cargo，未跑 cargo check，真机打包验证。
+
+## 日志说明（2026-12-21）
+- 日志页默认最新在上，按钮可切最旧在上。
+- core.log：内核全级别（debug/info/警告/错误）混在一起；error.log：只记错误，找错误看这个；traffic.log：流量，每小时整点追加上一小时，所以文件时间滞后，界面显示已记到几点、下次几点追加。
+- V1 日志目录 ~/Library/Application Support/VueClashMimo/logs/，V2 为 VueClashMimoV2/logs/，分开不共用。
+
+- 开代理失败处理：先起内核、成功才写系统代理；内核启动瞬时失败自动重试一次，端口被占直接报冲突；任何一步失败回滚系统代理并在开关下方显示原因，详情记 error.log，不会留系统代理指向没在跑的内核。
+
+// 2026-12-21 全量审计优化：P0 闲置轮询不再拉起内核（仅代理/TUN开时自愈）、测速/接管失败界面可见、UUID安全切片、系统代理缓存5s。

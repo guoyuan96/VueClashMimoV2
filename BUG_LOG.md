@@ -81,3 +81,72 @@
 
 ## 2026-12-21 版本号/检查更新/DMG
 - 此前有版本号但界面不显示、无检查更新、V2 只打 .app 无 DMG。现界面显示 v2.0.0，手动检查更新查 `guoyuan96/VueClashMimoV2` Releases（私有/无 Release 时 404 如实提示），DMG 配置补齐。单测补版本号比对与 404/新版/最新版判定（假 fetch）。
+
+## 2026-12-21 首页空白同源 bug（mode 未声明）
+- 与 V1 同一处：`watch(err, v=>logErr(v)), mode = ref('rule')` 截断 const 声明，setup 抛 ReferenceError 整页空白。已改为 watch 独立一行 + `const mode = ref('rule')`，前端 build 过。
+
+## 2026-12-21 V2 首页空白详细复盘（与 V1 分开记录）
+- 现象：用户打开 V2 安装包同样空白，用户已把 V2 从「应用程序」删除。桌面上还有 VueClashMimoV2.app，但那是 19:28 打的包，早于 19:30 的修复同步，包内仍是空白版；源码修了不等于已装的 App 修了，必须重新打包。
+- 根源（与 V1 同一处代码、但本版单独记）：V2 界面是从 V1 复制适配的，删红色错误框时同一行被改坏：`watch(err, v=>logErr(v)), mode = ref('rule'), sub = ref(null), ...`。原来行首的 `const` 一次声明 mode/sub/subs 等一串变量；`const` 被 watch 插入挤掉后，逗号从「继续声明」变成逗号运算符，整行变成给一串未声明变量赋值。
+- 为什么整页空白：Vue 组件编译为 ES 模块、严格模式，给未声明变量赋值直接抛 `ReferenceError: mode is not defined`；这行在 setup 阶段，setup 抛错则组件挂载中断、模板不渲染，整页空白。注意这与之前 V2 的 ACL 报错/首页闪烁不是同一个问题：那次界面能渲染、是 bridge 被 ACL 拒；这次是 setup 根本没跑完。
+- 为什么构建和单测都没测出来：这行语法合法（逗号运算符），Vite/Tauri 打包只转译打包、不执行 setup，build 照样过；V2 当时的测试是前端 update-check 纯函数单测加 Rust cargo check，没有一条真正挂载渲染过 App.vue、也不查控制台，所以全过也发现不了。单测过不等于界面能打开。
+- 修复：`watch(err, v=>logErr(v))` 独立成一行（App.vue:389），下一行恢复 `const mode = ref('rule'), sub = ref(null), ...`（App.vue:390）；前端 build 通过，构建产物含「系统代理」，修复已同步桌面源码 renderer-dist（assets/index-BwtL97Q_.js，19:30 同步）。
+- 防再犯：V1 已加禁止该写法的回归单测；V2 还应补同样的回归检查，并把「真渲染一遍看 DOM+控制台」作为界面交付前固定步骤（此项待补，不算已完成）。
+- 未验证（不能算真机修好）：需用户先 Cmd+Q 退出旧 V2 后重新打包（cd ~/Desktop/VueClashMimoV2 && npm install && npm run pack && cp -R src-tauri/target/release/bundle/macos/*.app ~/Desktop/ && open ~/Desktop/VueClashMimoV2.app），DMG 在 src-tauri/target/release/bundle/dmg/，拖进「应用程序」安装；真机打开确认首页显示、活动监视器内存数，回报后才算 V2 空白关闭。
+
+## 2026-12-21 空白页防再犯落地（启动自检/渲染测试/全局弹框）
+- 上一条留的待补项本次补齐：V2 新增 `npm run test:render`（scripts/render-test.mjs + render-test-electron.cjs）。V2 无 Electron 依赖，借 `../proxy-app/node_modules/.bin/electron`（依次回退 CameraTool/DJIMicTool/QzoneTool/$ELECTRON_BIN，Linux 无 DISPLAY 用 xvfb-run）真加载 renderer-dist、真挂载 Vue，断言 DOM 含 ClashMimoV2/系统代理/当前节点、#app 有子元素、启动自检 ok、无 ReferenceError/SyntaxError/is not defined 类致命错误、无全局错误弹框。非 Tauri 环境 bridge 必然失败（__TAURI_INTERNALS__ 不存在）：这类业务错误容忍计数，实测界面照常渲染不空白（正文 246 字），不把 bridge 失败误判空白、也不放过真空白。
+- 单测补 2 条回归（共 9 条）：禁止 `watch(err...), mode =` 截断 const 的写法且必须有 `const mode = ref('rule')`；main.js 必须含 errorHandler/全局弹框/启动自检/client-error/unhandledrejection。
+- 全局错误弹框（src/main.js）：入口 try/catch mount + Vue errorHandler + window error（资源加载失败只写 log）+ unhandledrejection + mount 后启动自检（查 #app 内容/品牌名，结果挂 window.__CLASHMIMO_V2_SELF_CHECK__）。全局/致命错误 DOM 弹框显示真错误（textContent 写入、可关闭、同错 60 秒只弹一次）并回传 client-error 写 error.log；业务错误（bridge 通道/事件监听失败、订阅/内核/代理 IP）只写 error.log 不弹框，首页红错误框不恢复。Electron 实测：抛 ReferenceError 弹框显示，抛「通道 state 失败」不弹框。
+- 附带修：reportError/window.api.on 回传时 Tauri invoke 在 bridge 进不去（ACL/非 Tauri）时会同步抛 TypeError 而非 rejected Promise，原来 `.catch` 接不住会二次抛错；现 try/catch 静默，不递归报错。
+- 验证：npm test 9/9 过；npm run build 过（assets/index-BeNkTl43.js）；npm run test:render PASS（借 proxy-app Electron）。Rust 未改，本次界面改动热更新即可；但此前空白修复仍需用户 Cmd+Q 后重新打包一次才进已装 App，真机打开确认+内存数待回报，不算真机已修好。
+
+## 2026-12-21 订阅有节点、节点页无节点（隐藏规则 + 误记 Timeout + 无单实例锁）
+- 现象：用户问订阅里有节点、节点页却看不到节点。
+- 根源一（隐藏无账目）：Timeout 一次就隐藏、>500ms 慢节点隐藏，且不管系统代理开没开、
+  历史记录也直接隐藏；全藏时界面一片空白、不显示藏了多少/为什么，看起来像订阅丢了。
+- 根源二（误记 Timeout）：后端 delay_one 把任何失败都返回 0——内核没起来、端口冲突
+  （多开实例抢 45617/19091）、内核中途退出、接口连不上，全被当节点 Timeout 写进
+  delays + 持久化 timeoutCounts，全部节点被藏；真实错误也没单独写日志。
+- 根源三（无单实例锁）：V2 没有单实例限制，多开时第二实例内核抢端口失败，
+  正好触发根源二把节点全藏。
+- 修法（用户纠正规则）：隐藏只在系统代理/TUN 开启且本轮测速后生效，代理关全部显示；
+  开代理/TUN 自动测全部节点。隐藏规则抽到 src/node-visibility.js 纯函数单测；
+  节点页搜索行+分组头显示已隐藏数（Timeout/慢分开），全藏显示原因。
+  后端测速分类 classify_delay_response：传输失败/404/400/回包无 delay = 基础设施失败，
+  不进结果表、不写 delay/历史判定、不隐藏，真实错误写 error.log；
+  起内核前查混合/控制/DNS 端口占用报明冲突，内核刚起就退出立刻报错不等 20 秒。
+  单实例：查过离线 Cargo 缓存无 tauri-plugin-single-instance，std 等价实现
+  （127.0.0.1:46620 握手聚焦已有窗口、第二实例退出），不新增依赖、Cargo.toml 不动。
+- 验证：npm test 16/16（含代理关全显示、开代理未测全显示、测后隐藏计数对账、
+  全藏原因、基础设施失败不写 delay/Timeout/tested）；npm run test:render PASS；
+  cargo check --offline --target aarch64-apple-darwin --all-targets exit=0、0 warning
+  （假 cc + 内核占位文件，查完已删占位）。宿主机 cargo test 因 VM 缺 GTK 跑不了，
+  Rust 单测靠 aarch64 --all-targets 编译通过，真机打包后跑。
+- 未验证：真机重新打包后双开聚焦、开代理自动测速隐藏、关代理全显示，待用户实测；
+  本次不打包 DMG。
+
+## 2026-12-21 20:54 V2 订阅有 39 个节点、节点页却空（chunked 按字符解码）
+- 现象：真机订阅页 Ghepler 39 个节点，节点页「0 个可用节点 / 还没有订阅节点，先去订阅页导入」，首页「暂无节点」；内核运行中、系统代理未开。error.log 无 proxies 报错（静默失败）。
+- 根源：Rust `http_local_status` 解 chunked 时用 `chars().take(size)`——chunk 大小是字节数，节点名含中文/emoji 时按字符取多读，后续 chunk 全部错位；`/proxies` 大响应 JSON 解析失败变 `{raw}`，前端 `p.proxies` 为空把分组清空。`proxy_get`（查代理 IP）有同一处写法。
+- 修复：新增 `decode_chunked(&[u8])` + `parse_http_response` 全程按字节切，两处共用；`proxies` 通道回包无 proxies 对象时记 error.log 并回静态节点兜底；前端回包为空且订阅有节点时不清空已有分组。
+- 验证：JS 单测 17/17（新增回归锁三处）、vite build、render PASS；新解码函数抽出独立 rustc 跑中文+emoji chunked（切在多字节字符中间）完整拼回。VM 缺 mac 交叉 C 编译器，`cargo check --target aarch64-apple-darwin` 在 ring 的 cc 步骤失败（环境问题，非本次代码）；真机需打包一次（Rust 主进程改动）后验节点页。
+
+- 2026-12-21 V2 种子路径兼容 V1 新目录：V1 数据目录由 proxy-app/proxy-app 双层统一为 VueClashMimo 单层，seed_subscriptions_from_v1 原只读 `<旧名>/proxy-app/state.json`，新装 V2 会读不到 V1 订阅 URL。修复：每旧名先读直接 state.json、再兜底嵌套旧路径。未验证：本机无 cargo，cargo check 未跑；真机打包后删 V2 state 首开验证种子（或新装验证）。
+
+## 2026-12-21 日志看不懂/时间不像最新
+- 现象：用户不知道错误提示在哪、日志时间不像最新、core.log 全级别混、traffic 时间不对。
+- 根因：日志页默认旧在上新在下；界面没标注 core/error/traffic 分工；traffic.log 每小时整点才追加上一小时，文件时间必然滞后且界面没说明。
+- 修复：默认最新在上（按钮显示当前排序）；日志页三行分别标注 core 全级别/error 只错误/traffic 每小时追加及各自路径；订阅页 traffic.log 行显示已记到整点与下次追加整点。纯界面改动，热更新，不用打包。
+- 验证：单测新增回归，vite build 通过。真机显示待用户确认。
+
+## 2026-12-21 TUN 关掉不自动恢复系统代理（标注 03 核对）
+- 现象：用户讲清 TUN 意义=临时强制接管学域名、关掉恢复系统代理后应用走系统代理命中规则；核对发现学习/规则持久化已有，但关 TUN 只在开 TUN 前系统代理已开时才恢复，没开就关完什么都不开；且关前最后一波连接（轮询 1 秒）没学就停内核，会漏域名。
+- 修复：关 TUN 前先拉一次 /connections 学完最后一波并落盘（取消防抖）；关后只要有订阅就自动恢复系统代理（重启内核写入学到的规则生效+系统代理指向本版+终端注入+守护），恢复失败明说并记 error.log，不假报。原型图 03 标注与 README 同步写清流程。
+- 验证：单测新增回归（V1 学 WhatsApp 域名成 PROCESS-NAME/DOMAIN-SUFFIX 规则+自动恢复源码断言；V2 同名源码断言）。主进程/Rust 改动需打包，真机 TUN 开关实测待确认。
+
+## 2026-12-21 开代理内核启动失败处理
+- 问题同 V1：先起内核后写系统代理不会断网，但失败界面不显示、写代理中途失败不回滚、无重试。
+- 修复：ensure_core 瞬时失败 1 秒后自动重试一次（端口冲突/授权取消/内核缺失不重试，端口预检原有）；start_all 失败回滚系统代理（快照还原）+清终端注入+停闲置内核；开关下方浅红框显示失败原因。单测 20/20、vite build PASS；Rust VM 无 rustfmt/cargo 环境未编译检查。Rust 改动需打包一次，界面热更新。
+
+// 2026-12-21 全量审计优化：P0 闲置轮询不再拉起内核（仅代理/TUN开时自愈）、测速/接管失败界面可见、UUID安全切片、系统代理缓存5s。

@@ -47,6 +47,7 @@ pub struct Shared {
     tun_learn_deadline: i64,
     last_error_log_key: String,
     last_error_log_at: i64,
+    pending_focus: bool, // 第二实例请求聚焦时主窗口还没建好，先记下，setup 后补聚焦
 }
 pub type SharedState = Arc<Mutex<Shared>>;
 
@@ -80,8 +81,9 @@ const DNS_PORT: u16 = 1054;
 const IP_CHECK_START: u16 = 45618;
 const IP_CHECK_END: u16 = 45637;
 const HOT_PORT: u16 = 46619; // 界面热更新本地静态服务器（只绑 127.0.0.1）
+const SINGLE_PORT: u16 = 46620; // 单实例锁+聚焦通道（只绑 127.0.0.1）；离线缓存无 tauri-plugin-single-instance，用 std 等价实现，不新增依赖
 // V1 端口组（44617/19090/1053/44618-44637）与 V2 自己的控制/DNS/查IP端口都不许设成混合端口
-const AVOID_PORTS: [u16; 39] = [7897,17897,44617,19090,1053,19091,1054,46619,3306,6379,11211,2375,5432,27017,8080,8000,5050,22,80,443,53,25,110,143,993,995,587,465,1433,1521,9200,5601,5672,15672,9092,2181,8848,3000,5000];
+const AVOID_PORTS: [u16; 40] = [7897,17897,44617,19090,1053,19091,1054,46619,46620,3306,6379,11211,2375,5432,27017,8080,8000,5050,22,80,443,53,25,110,143,993,995,587,465,1433,1521,9200,5601,5672,15672,9092,2181,8848,3000,5000];
 const RESERVED: [&str; 7] = ["PROXY", "GLOBAL", "DIRECT", "REJECT", "全球智能", "香港智能", "AI专用"];
 const SUPPORTED: [&str; 10] = ["vless", "vmess", "trojan", "ss", "hysteria2", "tuic", "wireguard", "anytls", "http", "socks5"];
 
@@ -250,10 +252,10 @@ fn seed_subscriptions_from_v1() -> (Vec<Value>, Option<Value>, Vec<String>) {
     let mut from: Vec<String> = Vec::new();
     for name in USERDATA_NAMES {
         if name == "VueClashMimoV2" { continue; }
-        let f = root.join(name).join("proxy-app").join("state.json");
-        let st = match std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-            Some(v) => v, None => continue,
-        };
+        // V1 数据目录已统一为 VueClashMimo/state.json（单层）；旧双层 <旧名>/proxy-app/state.json 兜底
+        let st = [root.join(name).join("state.json"), root.join(name).join("proxy-app").join("state.json")]
+            .iter().find_map(|f| std::fs::read_to_string(f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()));
+        let st = match st { Some(v) => v, None => continue };
         let mut added = 0usize;
         for sub in st.get("subscriptions").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
             let url = sub.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -795,7 +797,45 @@ fn url_encode(s: &str) -> String {
     }
     out
 }
-fn http_local(method: &str, path: &str, body: Option<&Value>, timeout_ms: u64) -> Result<Value, String> {
+// chunked 解码必须按字节切：chunk 大小是字节数，节点名含中文/emoji 时按字符数取会多读、
+// 后续 chunk 全部错位，/proxies 这种大响应 JSON 解析失败变 {raw}，节点页就空了（2026-12-21 真机复现）。
+fn decode_chunked(body: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = body;
+    loop {
+        let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") else { break };
+        let size_line = String::from_utf8_lossy(&rest[..pos]).trim().to_string();
+        // chunk 扩展（;ext）不参与大小
+        let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        if size == 0 { break; }
+        let after = &rest[pos + 2..];
+        let take = size.min(after.len());
+        out.extend_from_slice(&after[..take]);
+        rest = &after[take..];
+        if rest.starts_with(b"\r\n") { rest = &rest[2..]; }
+        if take < size { break; }
+    }
+    out
+}
+fn parse_http_response(raw: &[u8]) -> (u16, Value) {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let (head, body) = match split {
+        Some(i) => (&raw[..i], &raw[i + 4..]),
+        None => (raw, &[][..]),
+    };
+    let head_text = String::from_utf8_lossy(head).to_string();
+    let status: u16 = head_text.lines().next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok()).unwrap_or(0);
+    let decoded = if head_text.to_lowercase().contains("transfer-encoding: chunked") {
+        decode_chunked(body)
+    } else { body.to_vec() };
+    let text = String::from_utf8_lossy(&decoded).to_string();
+    if text.trim().is_empty() { return (status, json!({})); }
+    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+    (status, value)
+}
+fn http_local_status(method: &str, path: &str, body: Option<&Value>, timeout_ms: u64) -> Result<(u16, Value), String> {
     use std::net::TcpStream;
     let mut stream = TcpStream::connect_timeout(&format!("127.0.0.1:{}", CONTROL_PORT).parse().unwrap(), Duration::from_millis(timeout_ms))
         .map_err(|e| format!("内核接口连不上：{}", e))?;
@@ -807,26 +847,30 @@ fn http_local(method: &str, path: &str, body: Option<&Value>, timeout_ms: u64) -
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let body_text = text.split("\r\n\r\n").nth(1).unwrap_or("");
-    // chunked 传输解码
-    let decoded = if text.to_lowercase().contains("transfer-encoding: chunked") {
-        let mut out = String::new(); let mut rest = body_text;
-        loop {
-            let (size_line, after) = match rest.split_once("\r\n") { Some(x) => x, None => break };
-            let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
-            if size == 0 { break; }
-            out.push_str(&after.chars().take(size).collect::<String>());
-            rest = &after[size.min(after.len())..];
-            rest = rest.strip_prefix("\r\n").unwrap_or(rest);
-        }
-        out
-    } else { body_text.to_string() };
-    if decoded.trim().is_empty() { return Ok(json!({})); }
-    serde_json::from_str(&decoded).or_else(|_| Ok(json!({"raw": decoded})))
+    Ok(parse_http_response(&raw))
+}
+fn http_local(method: &str, path: &str, body: Option<&Value>, timeout_ms: u64) -> Result<Value, String> {
+    http_local_status(method, path, body, timeout_ms).map(|(_, v)| v)
 }
 fn core_api(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
     http_local(method, path, body, 8000)
+}
+// 测速结果分类：Ok(>0)=延迟，Ok(0)=内核明确回的节点连不通/超时（真 Timeout，可隐藏），
+// Err=基础设施失败（内核未起/端口冲突/接口连不上/内核里没这个节点/回包看不懂），
+// 这种绝不能记成 Timeout 写进 delay/历史把节点藏掉，必须把真实错误写日志。
+fn classify_delay_response(status: u16, body: &Value) -> Result<u64, String> {
+    if let Some(d) = body.get("delay").and_then(|v| v.as_u64()) {
+        return Ok(d);
+    }
+    let msg = body.get("message").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    match status {
+        404 => Err(format!("内核里找不到这个节点（HTTP 404{}），配置可能不一致，未记 Timeout",
+            if msg.is_empty() { String::new() } else { format!("：{}", msg) })),
+        400 => Err(format!("测速请求被内核拒绝（HTTP 400{}），未记 Timeout",
+            if msg.is_empty() { String::new() } else { format!("：{}", msg) })),
+        s if s >= 400 => Ok(0), // 内核已响应且明确测速失败（503/504 等）= 节点真连不通
+        _ => Err(format!("内核测速回包没有 delay（HTTP {}），未记 Timeout", status)),
+    }
 }
 fn core_running(shared: &SharedState) -> bool {
     let mut sh = shared.lock().unwrap();
@@ -877,7 +921,7 @@ fn system_proxy_states(shared: &SharedState) -> Value {
     {
         let sh = shared.lock().unwrap();
         if let Some((t, v)) = &sh.proxy_cache {
-            if now_ms() - t < 2000 { return v.clone(); }
+            if now_ms() - t < 5000 { return v.clone(); } // 5s缓存减少 networksetup 派生
         }
     }
     let result = system_proxy_states_raw();
@@ -1015,27 +1059,36 @@ fn set_terminal_env(shared: &SharedState, on: bool) -> String {
     if on { "终端环境变量已注入（新开终端生效）".into() } else { "终端环境变量已清除".into() }
 }
 
-fn delay_one(name: &str, timeout: u64) -> u64 {
+fn delay_one_result(name: &str, timeout: u64) -> Result<u64, String> {
     let path = format!("/proxies/{}/delay?url={}&timeout={}", url_encode(name), url_encode("http://www.gstatic.com/generate_204"), timeout);
-    core_api("GET", &path, None).ok().and_then(|d| d.get("delay").and_then(|v| v.as_u64())).unwrap_or(0)
+    // 传输层失败（内核未起/端口冲突/内核中途退出）是基础设施错误，不是节点 Timeout
+    let (status, body) = http_local_status("GET", &path, None, 8000)
+        .map_err(|e| format!("测速时内核接口失败（{}），未记 Timeout", e))?;
+    classify_delay_response(status, &body)
 }
-fn delay_all(names: Vec<String>) -> Value {
+// 返回（真结果表，基础设施失败清单）：失败节点不进结果表，界面就不会写 delay/记 Timeout/隐藏
+fn delay_all(names: Vec<String>) -> (Value, Vec<String>) {
     // 并发上限 48
     let out = Arc::new(Mutex::new(Map::new()));
+    let infra = Arc::new(Mutex::new(Vec::<String>::new()));
     let idx = Arc::new(AtomicU64::new(0));
     let names = Arc::new(names);
     let mut handles = Vec::new();
     for _ in 0..48.min(names.len()) {
-        let (out, idx, names) = (out.clone(), idx.clone(), names.clone());
+        let (out, infra, idx, names) = (out.clone(), infra.clone(), idx.clone(), names.clone());
         handles.push(std::thread::spawn(move || loop {
             let i = idx.fetch_add(1, Ordering::SeqCst) as usize;
             if i >= names.len() { break; }
-            let d = delay_one(&names[i], 3000);
-            out.lock().unwrap().insert(names[i].clone(), json!(d));
+            match delay_one_result(&names[i], 3000) {
+                Ok(d) => { out.lock().unwrap().insert(names[i].clone(), json!(d)); }
+                Err(e) => { infra.lock().unwrap().push(format!("{}：{}", names[i], e)); }
+            }
         }));
     }
     for h in handles { let _ = h.join(); }
-    Value::Object(Arc::try_unwrap(out).map(|m| m.into_inner().unwrap()).unwrap_or_default())
+    let map = Arc::try_unwrap(out).map(|m| m.into_inner().unwrap()).unwrap_or_default();
+    let errs = Arc::try_unwrap(infra).map(|m| m.into_inner().unwrap()).unwrap_or_default();
+    (Value::Object(map), errs)
 }
 fn pick_fastest_alive(shared: &SharedState) -> Option<(String, u64)> {
     let p = core_api("GET", "/proxies", None).ok()?;
@@ -1045,7 +1098,7 @@ fn pick_fastest_alive(shared: &SharedState) -> Option<(String, u64)> {
         .filter_map(|x| x.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .filter(|n| !["DIRECT", "REJECT", "GLOBAL", "PROXY"].contains(&n.as_str())).collect();
     if names.is_empty() { return None; }
-    let delays = delay_all(names);
+    let (delays, _infra) = delay_all(names); // 基础设施失败的节点不在表里，不会被误选/误判
     let mut alive: Vec<(String, u64)> = delays.as_object().map(|o| o.iter()
         .filter_map(|(k, v)| v.as_u64().filter(|d| *d > 0).map(|d| (k.clone(), d))).collect()).unwrap_or_default();
     alive.sort_by(|a, b| is_us_node(&b.0).cmp(&is_us_node(&a.0)).then(a.1.cmp(&b.1)));
@@ -1091,7 +1144,12 @@ fn maybe_switch_on_timeout(shared: &SharedState, line: &str, level: &str) {
                     _ => break,
                 }
             }
-            if delay_one(&cur, 3000) > 0 { return Some(()); } // 当前节点还活，不切
+            // 基础设施失败（内核接口连不上）不算节点超时，不切换、不记 Timeout
+            match delay_one_result(&cur, 3000) {
+                Ok(d) if d > 0 => return Some(()), // 当前节点还活，不切
+                Ok(_) => {}
+                Err(e) => { push_log(&shared2, &format!("level=error 自动切换判定失败（{}），未切换", e)); return Some(()); }
+            }
             match pick_fastest_alive(&shared2) {
                 Some((name, delay)) => push_log(&shared2, &format!("节点超时已自动切换到 {}（延迟 {}ms）", name, delay)),
                 None => push_log(&shared2, "level=error 节点超时且无可用节点可切换，看日志文件"),
@@ -1126,12 +1184,33 @@ fn apply_selection(shared: &SharedState) {
 fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
+fn udp_port_free(port: u16) -> bool {
+    std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+}
+fn port_conflict_error(occupied: &[u16]) -> String {
+    format!("端口冲突：{} 已被占用（可能是另一个 VueClashMimoV2 或残留内核还在运行），内核未启动；先 Cmd+Q 完全退出旧版再试",
+        occupied.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("、"))
+}
 fn start_core(shared: &SharedState) -> Result<String, String> {
     if core_running(shared) { return Ok("内核已在运行".into()); }
     {
         let mut sh = shared.lock().unwrap();
         let state_port = sh.state.get("port").and_then(|v| v.as_u64()).unwrap_or(MIXED_PORT as u64) as u16;
         sh.ip_check_port = (IP_CHECK_START..=IP_CHECK_END).find(|p| *p != state_port && *p != CONTROL_PORT && *p != DNS_PORT && port_free(*p)).unwrap_or(IP_CHECK_START);
+    }
+    // 起内核前先查端口：被别的实例/残留内核占着时直接报冲突，不让测速把全节点误记 Timeout
+    {
+        let mixed = state_port(shared) as u16;
+        let mut occupied: Vec<u16> = Vec::new();
+        for p in [mixed, CONTROL_PORT] {
+            if !port_free(p) && !occupied.contains(&p) { occupied.push(p); }
+        }
+        if !udp_port_free(DNS_PORT) && !occupied.contains(&DNS_PORT) { occupied.push(DNS_PORT); }
+        if !occupied.is_empty() {
+            let msg = port_conflict_error(&occupied);
+            push_log(shared, &format!("level=error {}", msg));
+            return Err(msg);
+        }
     }
     let dir = write_config(shared)?;
     let (tun, app) = { let sh = shared.lock().unwrap(); (sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false), sh.app.clone()) };
@@ -1171,6 +1250,12 @@ fn start_core(shared: &SharedState) -> Result<String, String> {
         sh.core = Some(child); sh.core_pid = pid; sh.core_elevated = false;
     }
     for _ in 0..40 {
+        if !core_running(shared) {
+            // 内核进程刚起就退出（多半端口冲突/配置错）：立刻报真实失败，不等满 20 秒、不让测速误记 Timeout
+            let msg = "内核进程启动后立即退出（多半端口冲突或配置错误，详情看 core.log），内核未启动".to_string();
+            push_log(shared, &format!("level=error {}", msg));
+            return Err(msg);
+        }
         if core_api("GET", "/version", None).is_ok() {
             {
                 let mut sh = shared.lock().unwrap();
@@ -1183,7 +1268,7 @@ fn start_core(shared: &SharedState) -> Result<String, String> {
     }
     // 启动超时清掉标记，否则永远回「已在运行」拉不起来
     stop_core(shared);
-    Err("内核启动超时，看日志文件".into())
+    Err("内核启动超时（20 秒控制口无响应），详情看 logs/core.log 与 error.log".into())
 }
 fn ensure_core(shared: &SharedState) -> Result<String, String> {
     if core_running(shared) { return Ok("内核已在运行".into()); }
@@ -1192,7 +1277,16 @@ fn ensure_core(shared: &SharedState) -> Result<String, String> {
         push_log(shared, "level=error 内核未启动：还没有导入订阅链接");
         return Err("还没有导入订阅链接".into());
     }
-    start_core(shared)
+    match start_core(shared) {
+        Ok(m) => Ok(m),
+        Err(e) => {
+            // 自愈重试一次：瞬时失败再试；端口冲突/授权取消/内核文件缺失重试也没用，不重试
+            if e.contains("端口冲突") || e.contains("授权被取消") || e.contains("找不到 mihomo") { return Err(e); }
+            push_log(shared, &format!("level=warning 内核启动失败，1 秒后自动重试一次：{}", e));
+            std::thread::sleep(Duration::from_millis(1000));
+            start_core(shared)
+        }
+    }
 }
 fn stop_core(shared: &SharedState) -> String {
     let (elevated, pid) = { let sh = shared.lock().unwrap(); (sh.core_elevated, sh.core_pid) };
@@ -1296,18 +1390,34 @@ fn start_all(shared: &SharedState, force: bool) -> Result<String, String> {
         Ok(format!("{}；{}；{}", a, b, c))
     })();
     if let Err(e) = &result {
+        // 回滚：内核先起、系统代理后写，内核失败时系统代理没动；写系统代理中途失败则还原
+        // 已写入部分（有快照还原快照，否则只关指向本软件的），清终端注入、停闲置内核，
+        // 绝不留「系统代理指向没在跑的内核」导致全机断网。
         { shared.lock().unwrap().desired_running = false; }
+        let states = system_proxy_states(shared);
+        let port = state_port(shared);
+        let ours = states.as_array().map(|a| a.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| is_ours(x, port)).unwrap_or(false)))).unwrap_or(false);
+        if ours {
+            let _ = set_system_proxy(shared, false);
+            let snap = { let mut sh = shared.lock().unwrap(); let s = sh.prev_snapshot.take(); sh.we_set_proxy = false; s };
+            if let Some(snap) = snap { restore_snapshot(&snap); }
+            push_log(shared, "打开失败已回滚系统代理设置");
+        }
+        set_terminal_env(shared, false);
+        let tun_on = shared.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !tun_on && core_running(shared) { stop_core(shared); }
         push_log(shared, &format!("level=error 打开系统代理失败：{}", e));
     }
     result
 }
 
-fn monitor_tun_learn(shared: &SharedState, conns: &[Value]) {
+fn monitor_tun_learn(shared: &SharedState, conns: &[Value], flush: bool) -> usize {
     let mut changed = false;
+    let mut learned = 0usize;
     {
         let mut sh = shared.lock().unwrap();
-        if sh.state.get("tun").and_then(|v| v.as_bool()) != Some(true) { return; }
-        if sh.state.get("mode").and_then(|v| v.as_str()) != Some("rule") { return; }
+        if sh.state.get("tun").and_then(|v| v.as_bool()) != Some(true) { return 0; }
+        if sh.state.get("mode").and_then(|v| v.as_str()) != Some("rule") { return 0; }
         let skip = ["Google Chrome","Chromium","Safari","Firefox","Microsoft Edge","mihomo","代理上网","畅行","ChangXing","ClashData","VueMiMo","VueClashMimo","VueClashMimoV2","Electron","Clash","WeChat","微信","QQ","DingTalk","钉钉","Feishu","飞书","kernel_task","launchd","mdnsresponder"];
         let mut forced = sh.state.get("forcedProxyApps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let mut custom: Vec<Value> = sh.state.get("customRules").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -1325,7 +1435,7 @@ fn monitor_tun_learn(shared: &SharedState, conns: &[Value]) {
             if !forced.iter().any(|x| x.get("process").and_then(|v| v.as_str()) == Some(process.as_str())
                 && x.get("host").and_then(|v| v.as_str()) == Some(host.as_str())) {
                 forced.push(json!({"process": process, "host": host, "at": chrono::Utc::now().to_rfc3339()}));
-                changed = true;
+                changed = true; learned += 1;
             }
             if !custom.iter().any(|x| x.as_str() == Some(host.as_str())) {
                 custom.push(json!(host)); changed = true;
@@ -1337,10 +1447,12 @@ fn monitor_tun_learn(shared: &SharedState, conns: &[Value]) {
                 o.insert("customRules".into(), Value::Array(custom));
             }
             save_state(&sh.state);
-            sh.tun_learn_deadline = now_ms() + 3000; // 防抖 3 秒攒一批再重载
+            // flush=关 TUN 前最后一波：只落盘，配置由恢复系统代理时重启内核统一写入生效
+            sh.tun_learn_deadline = if flush { 0 } else { now_ms() + 3000 }; // 防抖 3 秒攒一批再重载
         }
     }
-    if changed { push_log(shared, "TUN 学习到新 App 域名，已记入持久规则（关 TUN 后保留）"); }
+    if changed { push_log(shared, &format!("TUN 学习到 {} 条新 App 域名，已记入持久规则（关 TUN 后保留）", learned)); }
+    learned
 }
 fn polling_loop(shared: SharedState) {
     loop {
@@ -1360,9 +1472,10 @@ fn polling_loop(shared: SharedState) {
         }
         if !core_running(&shared) {
             // 内核常驻：意外退出自动拉起（有订阅、非退出中）
-            let (has_sub, desired) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.desired_running) };
-            if has_sub {
-                if desired { push_log(&shared, "系统代理开着但内核不在，自动拉起内核"); }
+            let (has_sub, desired, tun_on) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.desired_running, sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
+            // 闲置停内核：代理/TUN 都关时绝不拉起（否则关代理/让出停的内核 1 秒复活占内存端口）
+            if has_sub && (desired || tun_on) {
+                push_log(&shared, "系统代理/TUN 开着但内核不在，自动拉起内核");
                 match ensure_core(&shared) {
                     Ok(_) => push_log(&shared, "内核已自动重启"),
                     Err(e) => {
@@ -1398,7 +1511,7 @@ fn polling_loop(shared: SharedState) {
                     sh.poll_fail_logged = false;
                     sh.speed.clone()
                 };
-                monitor_tun_learn(&shared, &conns);
+                monitor_tun_learn(&shared, &conns, false);
                 if let Some(app) = shared.lock().unwrap().app.clone() {
                     let _ = app.emit("traffic", payload.clone());
                 }
@@ -1671,20 +1784,12 @@ fn proxy_get(url: &str, port: u16, hops: u8) -> Result<String, String> {
         return proxy_get(&next, port, hops + 1);
     }
     if status != 200 { return Err(format!("HTTP {}", status)); }
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let body: &[u8] = match split { Some(i) => &raw[i + 4..], None => &[] };
     if text.to_lowercase().contains("transfer-encoding: chunked") {
-        let mut out = String::new(); let mut rest = body;
-        loop {
-            let (size_line, after) = match rest.split_once("\r\n") { Some(x) => x, None => break };
-            let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
-            if size == 0 { break; }
-            out.push_str(&after.chars().take(size).collect::<String>());
-            rest = &after[size.min(after.len())..];
-            rest = rest.strip_prefix("\r\n").unwrap_or(rest);
-        }
-        return Ok(out);
+        return Ok(String::from_utf8_lossy(&decode_chunked(body)).to_string());
     }
-    Ok(body.to_string())
+    Ok(String::from_utf8_lossy(body).to_string())
 }
 fn norm_country(c: &str) -> String {
     let map = [("US","United States"),("SG","Singapore"),("HK","Hong Kong"),("JP","Japan"),("TW","Taiwan"),("KR","Korea"),("GB","United Kingdom"),("UK","United Kingdom"),("DE","Germany"),("FR","France"),("CA","Canada"),("AU","Australia"),("NL","Netherlands"),("MY","Malaysia"),("TH","Thailand"),("VN","Vietnam"),("PH","Philippines"),("ID","Indonesia"),("IN","India"),("TR","Turkey"),("RU","Russia"),("CN","China")];
@@ -2182,28 +2287,46 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
                 return Ok(json!(if cur { "TUN 模式已开启" } else { "TUN 模式已关闭" }));
             }
             let (was_proxy, snap, prev_tun) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.prev_snapshot.clone(), cur) };
+            // 关 TUN 前先把最后一波连接学完（轮询 1 秒一次，不等下一轮就关会漏掉刚访问的域名）
+            if !on && prev_tun && core_running(shared) {
+                match core_api("GET", "/connections", None) {
+                    Ok(c) => { let conns = c.get("connections").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                               monitor_tun_learn(shared, &conns, true); }
+                    Err(e) => push_log(shared, &format!("level=warning 关 TUN 前最后学习失败（已学到的规则不受影响）：{}", e)),
+                }
+            }
             stop_core(shared);
             { let mut sh = shared.lock().unwrap();
               if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(on)); }
               save_state(&sh.state); sh.prev_snapshot = snap; }
-            if on || was_proxy {
+            // TUN 只是临时接管：关掉后自动恢复系统代理模式（开 TUN 前系统代理没开也恢复打开），
+            // 学到的 PROCESS-NAME/域名强制代理规则随重启内核写入配置生效，应用之后走系统代理命中。
+            let has_sub = { let sh = shared.lock().unwrap(); !subs(&sh.state).is_empty() };
+            let restore_proxy = !on && has_sub;
+            if on || was_proxy || restore_proxy {
                 if let Err(e) = ensure_core(shared) {
-                    { let mut sh = shared.lock().unwrap();
-                      if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(prev_tun)); }
-                      save_state(&sh.state); }
-                    if prev_tun || was_proxy { let _ = ensure_core(shared); }
-                    return Err(e);
+                    if on {
+                        { let mut sh = shared.lock().unwrap();
+                          if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(prev_tun)); }
+                          save_state(&sh.state); }
+                        if prev_tun || was_proxy { let _ = ensure_core(shared); }
+                        return Err(e);
+                    }
+                    { shared.lock().unwrap().desired_running = false; }
+                    push_log(shared, &format!("level=error TUN 已关闭，但自动恢复系统代理失败：{}", e));
+                    return Err(format!("TUN 已关闭，但自动恢复系统代理失败：{}", e));
                 }
             }
-            if was_proxy {
+            if was_proxy || restore_proxy {
                 { shared.lock().unwrap().desired_running = true; }
                 set_system_proxy(shared, true)?;
                 { shared.lock().unwrap().we_set_proxy = true; }
                 set_terminal_env(shared, true);
             }
             let learned = shared.lock().unwrap().state.get("forcedProxyApps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            if restore_proxy { push_log(shared, &format!("TUN 已关闭，已自动恢复系统代理，学到的 {} 条 App 规则已写入配置生效", learned)); }
             Ok(json!(if on { "TUN 已开启（临时接管，期间学到的 App 规则会持久保存）".to_string() }
-                else { format!("TUN 已关闭，学到的 {} 条 App 规则已保留，只开系统代理即可", learned) }))
+                else { format!("TUN 已关闭，学到的 {} 条 App 规则已保留并生效，已自动恢复系统代理", learned) }))
         }
         "mode" => {
             let mode = arg_str(arg);
@@ -2219,7 +2342,13 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
         }
         "proxies" => {
             if core_running(shared) {
-                if let Ok(p) = core_api("GET", "/proxies", None) { return Ok(p); }
+                match core_api("GET", "/proxies", None) {
+                    // 回包必须真有 proxies 对象才用；解析失败变 {raw} 时绝不能把空表给界面
+                    // （订阅有 39 个节点、节点页却提示没订阅），记 error.log 并回静态节点兜底。
+                    Ok(p) if p.get("proxies").and_then(|v| v.as_object()).map(|o| !o.is_empty()).unwrap_or(false) => return Ok(p),
+                    Ok(_) => push_log(shared, "level=error 内核 /proxies 回包解析失败（无 proxies 对象），已回静态节点兜底，节点不会空"),
+                    Err(e) => push_log(shared, &format!("level=error 内核 /proxies 读取失败（{}），已回静态节点兜底", e)),
+                }
             }
             let sh = shared.lock().unwrap();
             Ok(static_proxies(&sh.state))
@@ -2255,9 +2384,30 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
             Ok(Value::Null)
         }
         "delay" => {
-            ensure_core(shared)?;
+            // 内核未起/端口冲突：直接报真实错误并写 error.log，绝不返回一表 0 把全部节点记成 Timeout 藏掉
+            if let Err(e) = ensure_core(shared) {
+                let msg = format!("测速失败，内核没起来（{}）；未记 Timeout，节点不会隐藏", e);
+                push_log(shared, &format!("level=error {}", msg));
+                return Err(msg);
+            }
+            if let Err(e) = core_api("GET", "/version", None) {
+                let msg = format!("测速失败，内核接口无响应（{}）；未记 Timeout，节点不会隐藏", e);
+                push_log(shared, &format!("level=error {}", msg));
+                let (desired, tun_on) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
+                if !desired && !tun_on { stop_core(shared); }
+                return Err(msg);
+            }
             let group = arg_str(arg);
-            let p = core_api("GET", "/proxies", None)?;
+            let p = match core_api("GET", "/proxies", None) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("测速失败，读不到内核节点表（{}）；未记 Timeout，节点不会隐藏", e);
+                    push_log(shared, &format!("level=error {}", msg));
+                    let (desired, tun_on) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
+                    if !desired && !tun_on { stop_core(shared); }
+                    return Err(msg);
+                }
+            };
             let proxies = p.get("proxies").and_then(|v| v.as_object()).cloned().unwrap_or_default();
             let names: Vec<String> = if group == "全部" {
                 proxies.values().filter(|x| x.get("all").is_none())
@@ -2267,9 +2417,18 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
                 all.iter().filter_map(|x| x.as_str().map(|s| s.to_string()))
                     .filter(|n| proxies.get(n).map(|g| g.get("all").is_none()).unwrap_or(true)).collect()
             } else if proxies.contains_key(&group) { vec![group] } else { Vec::new() };
-            let out = delay_all(names);
+            let total = names.len();
+            let (out, infra) = delay_all(names);
             let (desired, tun_on) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
             if !desired && !tun_on { stop_core(shared); } // 手动测速临时起内核，测完释放
+            if !infra.is_empty() {
+                // 基础设施失败的节点不在结果表里：不写 delay、不进历史判定、不隐藏；真实原因写 error.log
+                push_log(shared, &format!("level=error 测速有 {} 个节点因内核/接口问题没测成（未记 Timeout、不会隐藏），首个原因：{}",
+                    infra.len(), infra[0]));
+                if out.as_object().map(|o| o.is_empty()).unwrap_or(true) && total > 0 {
+                    return Err(format!("测速失败：{}（未记 Timeout，节点不会隐藏，详情看 error.log）", infra[0]));
+                }
+            }
             Ok(out)
         }
         "select-node" => {
@@ -2647,7 +2806,7 @@ fn node_detail(shared: &SharedState, name: &str) -> Result<Value, String> {
         } else if tls && !reality && ty != "ss" { enc.push("TLS".into()); }
         enc.dedup();
         let (cred_label, cred_value) = if !uuid.is_empty() {
-            ("UUID", format!("{}…{}", &uuid[..4.min(uuid.len())], &uuid[uuid.len().saturating_sub(4)..]))
+            ("UUID", format!("{}…{}", uuid.chars().take(4).collect::<String>(), uuid.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()))
         } else if n.get("password").is_some() { ("密码", "已设置（不显示）".into()) }
         else if n.get("private-key").is_some() { ("私钥", "已设置（不显示）".into()) }
         else if n.get("username").is_some() { ("账号", "已设置（不显示）".into()) }
@@ -2660,7 +2819,7 @@ fn node_detail(shared: &SharedState, name: &str) -> Result<Value, String> {
           "reality": reality, "tls": tls,
           "udp": n.get("udp").and_then(|v| v.as_bool()).unwrap_or(true),
           "encryption": enc.join(" · "), "credLabel": cred_label, "credValue": cred_value,
-          "uuidMasked": if uuid.is_empty() { String::new() } else { format!("{}…{}", &uuid[..4.min(uuid.len())], &uuid[uuid.len().saturating_sub(4)..]) }}));
+          "uuidMasked": if uuid.is_empty() { String::new() } else { format!("{}…{}", uuid.chars().take(4).collect::<String>(), uuid.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()) }}));
     }
     push_log(shared, &format!("level=warning 节点详情没找到：{}（订阅原文里没有同名节点）", target));
     Ok(Value::Null)
@@ -2989,7 +3148,80 @@ async fn bridge(channel: String, arg: Value, state: State<'_, SharedState>) -> R
     result
 }
 
+// ---- 单实例锁（std 等价实现，不新增依赖；离线 Cargo 缓存里没有 tauri-plugin-single-instance）----
+// 第一个实例绑住 127.0.0.1:46620 当锁并监听聚焦请求；第二个实例绑不上就发握手请求已有实例
+// 显示并聚焦主窗口，然后自己退出，绝不建第二个窗口/内核去抢 45617/19091 等端口。
+// 若 46620 被无关软件占着（握手对不上），不拒绝启动：写 error.log 后无锁继续，避免误杀。
+const SINGLE_HELLO: &str = "ClashMimoV2 focus";
+const SINGLE_OK: &str = "ClashMimoV2 ok";
+fn is_focus_request(line: &str) -> bool { line.trim() == SINGLE_HELLO }
+fn is_focus_response(line: &str) -> bool { line.trim() == SINGLE_OK }
+fn append_error_log_direct(line: &str) {
+    let f = error_log_file();
+    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        let _ = writeln!(file, "{}", line);
+    }
+}
+// 返回 Some(listener)=本实例是主实例；None=端口被无关软件占、无锁继续；已有 V2 在跑时直接退出进程
+fn single_instance_gate() -> Option<std::net::TcpListener> {
+    match std::net::TcpListener::bind(("127.0.0.1", SINGLE_PORT)) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            let addr: std::net::SocketAddr = format!("127.0.0.1:{}", SINGLE_PORT).parse().unwrap();
+            let handshake_ok = (|| -> bool {
+                let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+                    Ok(s) => s, Err(_) => return false,
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+                if stream.write_all(format!("{}\n", SINGLE_HELLO).as_bytes()).is_err() { return false; }
+                let mut buf = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut buf);
+                is_focus_response(&buf)
+            })();
+            if handshake_ok {
+                append_error_log_direct("level=warning VueClashMimoV2 已在运行，第二次启动已请求聚焦已有窗口并退出（单实例锁）");
+                std::process::exit(0);
+            }
+            append_error_log_direct(&format!(
+                "level=error 单实例端口 127.0.0.1:{} 被其他软件占用（{}）且握手对不上，本次无单实例锁继续启动", SINGLE_PORT, e));
+            None
+        }
+    }
+}
+fn focus_main_window(shared: &SharedState) {
+    let app = { shared.lock().unwrap().app.clone() };
+    match app {
+        Some(app) => {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }
+        None => { shared.lock().unwrap().pending_focus = true; }
+    }
+}
+fn start_single_instance_listener(listener: std::net::TcpListener, shared: SharedState) {
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut stream = match conn { Ok(s) => s, Err(_) => continue };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            if is_focus_request(&line) {
+                let _ = stream.write_all(format!("{}\n", SINGLE_OK).as_bytes());
+                push_log(&shared, "第二次启动已聚焦已有窗口（单实例锁），未新建窗口/内核");
+                focus_main_window(&shared);
+            }
+        }
+    });
+}
+
 pub fn run() {
+    // 单实例检查必须在读状态/起内核之前：第二实例什么都不碰，只聚焦已有窗口后退出
+    let single_listener = single_instance_gate();
     let (state, recovered) = load_state_recover();
     let shared: SharedState = Arc::new(Mutex::new(Shared {
         state, logs: Vec::new(), core: None, core_pid: 0, core_started_at: 0,
@@ -3001,8 +3233,11 @@ pub fn run() {
         node_switching: false, log_write_count: 0, app: None, net_cache: None,
         traffic_prev: HashMap::new(), proxy_cache: None, recovered_from: recovered,
         last_unsupported_key: String::new(), tun_learn_deadline: 0,
-        last_error_log_key: String::new(), last_error_log_at: 0,
+        last_error_log_key: String::new(), last_error_log_at: 0, pending_focus: false,
     }));
+    if let Some(listener) = single_listener {
+        start_single_instance_listener(listener, shared.clone());
+    }
     let shared_setup = shared.clone();
     let shared_event = shared.clone();
     let shared_run = shared.clone();
@@ -3011,6 +3246,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![bridge])
         .setup(move |app| {
             shared_setup.lock().unwrap().app = Some(app.handle().clone());
+            if shared_setup.lock().unwrap().pending_focus {
+                shared_setup.lock().unwrap().pending_focus = false;
+                focus_main_window(&shared_setup);
+            }
             start_hot_update(&shared_setup, app.handle());
             { let mut sh = shared_setup.lock().unwrap(); load_traffic(&mut sh); finalize_traffic(&mut sh); }
             let s1 = shared_setup.clone();
@@ -3115,9 +3354,54 @@ mod tests {
         assert!(validate_port(&json!(1054)).is_err());
         assert!(validate_port(&json!(45618)).is_err());
         assert!(validate_port(&json!(46619)).is_err()); // 热更新端口不许设成混合端口
+        assert!(validate_port(&json!(46620)).is_err()); // 单实例端口不许设成混合端口
         assert!(validate_port(&json!(7897)).is_err());
         assert!(validate_port(&json!(80)).is_err());
         assert!(validate_port(&json!(70000)).is_err());
+    }
+
+    #[test]
+    fn delay_classify_infra_not_timeout() {
+        // 真延迟 / 真 Timeout（内核明确回失败）才进结果表
+        assert_eq!(classify_delay_response(200, &json!({"delay": 123})).unwrap(), 123);
+        assert_eq!(classify_delay_response(200, &json!({"delay": 0})).unwrap(), 0);
+        assert_eq!(classify_delay_response(504, &json!({"message": "timeout"})).unwrap(), 0);
+        assert_eq!(classify_delay_response(503, &json!({"message": "dial error"})).unwrap(), 0);
+        // 基础设施/配置问题不许记 Timeout
+        assert!(classify_delay_response(404, &json!({"message": "proxy not found"})).is_err());
+        assert!(classify_delay_response(400, &json!({"message": "bad request"})).is_err());
+        assert!(classify_delay_response(200, &json!({})).is_err());
+        assert!(classify_delay_response(0, &json!({"raw": "garbage"})).is_err());
+    }
+    #[test]
+    fn chunked_chinese_nodes() {
+        // /proxies 大响应 chunked + 中文节点名：按字节解码，JSON 必须完整解析（旧版按字符取错位变 {raw}，节点页空）
+        let body = "{\"proxies\":{\"Ghepler\":{\"name\":\"Ghepler\",\"all\":[\"[Ghepler] 🇭🇰 香港05\",\"[Ghepler] 美国洛杉矶2\"]}}}";
+        let bytes = body.as_bytes();
+        let (a, b) = bytes.split_at(17); // 切在多字节字符中间也必须拼回
+        let mut raw = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n", a.len()).into_bytes();
+        raw.extend_from_slice(a); raw.extend_from_slice(format!("\r\n{:x}\r\n", b.len()).as_bytes());
+        raw.extend_from_slice(b); raw.extend_from_slice(b"\r\n0\r\n\r\n");
+        let (status, v) = parse_http_response(&raw);
+        assert_eq!(status, 200);
+        assert_eq!(v["proxies"]["Ghepler"]["all"][0], "[Ghepler] 🇭🇰 香港05");
+        assert_eq!(v["proxies"]["Ghepler"]["all"][1], "[Ghepler] 美国洛杉矶2");
+        // 非 chunked 照常
+        let raw2 = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", bytes.len(), body).into_bytes();
+        assert_eq!(parse_http_response(&raw2).1["proxies"]["Ghepler"]["name"], "Ghepler");
+    }
+    #[test]
+    fn port_conflict_message() {
+        let m = port_conflict_error(&[45617, 19091]);
+        assert!(m.contains("端口冲突") && m.contains("45617") && m.contains("19091"));
+    }
+    #[test]
+    fn single_instance_handshake() {
+        assert!(is_focus_request("ClashMimoV2 focus\n"));
+        assert!(!is_focus_request("ClashMimoV2 ok"));
+        assert!(!is_focus_request("hello"));
+        assert!(is_focus_response("ClashMimoV2 ok\n"));
+        assert!(!is_focus_response("ClashMimoV2 focus"));
     }
 
     #[test]
@@ -3157,7 +3441,7 @@ mod tests {
             poll_fail_logged: false, last_callback_alert_at: 0, node_switch_at: 0, node_switching: false,
             log_write_count: 0, app: None, net_cache: None, traffic_prev: HashMap::new(),
             proxy_cache: None, recovered_from: vec![], last_unsupported_key: String::new(), tun_learn_deadline: 0,
-        last_error_log_key: String::new(), last_error_log_at: 0,
+        last_error_log_key: String::new(), last_error_log_at: 0, pending_focus: false,
         }));
         let cfg = build_config(&shared).unwrap();
         let groups = cfg["proxy-groups"].as_array().unwrap();
