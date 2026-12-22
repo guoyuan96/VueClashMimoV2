@@ -14,10 +14,10 @@
       {
         "label": "main",
         "title": "VueClashMimo V2",
-        "width": 1120,
-        "height": 740,
-        "minWidth": 960,
-        "minHeight": 640
+        "width": 980,
+        "height": 660,
+        "minWidth": 880,
+        "minHeight": 600
       }
     ],
     "security": {

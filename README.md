@@ -15,7 +15,7 @@ Tauri 2 + Rust + Vue 3 重做版。界面与 Electron 版（VueClashMimo）完�
 - 多订阅共存、右键菜单、订阅分行卡片（来自/更新时间/已使用总量/到期时间）。
 - 全球智能粘性切换：美国节点 ≤300ms 不动，>300ms/连不通才换（优先美国，美国全挂换香港），
   香港时美国 ≤200ms 才切回；手动选的节点永不自动动。
-- 代理 IP 只在切换节点/手动刷新时查，IPv4 + 城市/国家中英 + 服务商，失败只写日志不提示。
+- 代理 IP 在切换节点/手动刷新时查（内核常驻时系统代理/TUN 关着也能经 ip-check 专用入口查当前节点出口），IPv4 + 城市/国家中英 + 服务商；查询失败原因显示在 IP 卡里（不弹框），15 秒后自动重试，不再一直空白。
 - 下载流量统计：今日/昨日/本小时/内核累计，波形带速度刻度，每小时追加 traffic.log，
   凌晨汇总昨日全天；打开日志可修改保存（行号+高亮）。
 - 系统代理冲突检测与接管确认、接管前快照还原、5 秒守护、终端环境变量注入。
@@ -79,11 +79,11 @@ command -v cargo >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.r
 
 ## 2026-12-21 界面热更新（不用打包）
 - V2 已实现与 V1 一样的界面热更新：Rust 后端起只绑 127.0.0.1:46619 的静态服务器，
-  托管桌面源码 `~/Desktop/VueClashMimoV2/renderer-dist`，窗口加载该界面；
+  托管数据目录 `~/Library/Application Support/VueClashMimoV2/renderer-dist`，窗口加载该界面（不读桌面，启动不弹桌面权限框）；
   2 秒轮询 index.html 的 mtime+size，同步新构建后自动刷新（等 600ms 等 assets 齐）。
-- 以后改界面（App.vue 等）：构建后把 renderer-dist 同步到桌面源码目录即可，
+- 以后改界面（App.vue 等）：构建后把 renderer-dist 同步到数据目录 `~/Library/Application Support/VueClashMimoV2/renderer-dist/` 即可（同步到桌面源码目录不会热更新、App 也不会去读桌面），
   运行中的 V2 自动刷新，不用打包、不用重启。同步顺序：assets 先、index.html 最后。
-- 桌面源码 renderer-dist 不存在或 46619 起不来时，自动退回包内界面，日志页有说明。
+- 数据目录 renderer-dist 不存在或 46619 起不来时，自动退回包内界面，日志页有说明。
 - 只有 Rust 后端改动才需要打包；本次热更新机制本身在后端，需打包一次才生效，
   之后界面改动全部热更新。热更新端口 46619 已加入混合端口禁用名单。
 - IPC 权限：capabilities/default.json 的 remote urls 只放行 http://127.0.0.1:46619；
@@ -102,7 +102,7 @@ command -v cargo >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.r
   `~/workspace/your_files/V1-V2-ClashVerge技术对比.md`。
 
 ## V1/V2 分开（2026-12-21）
-V2 独立：工程 ~/Desktop/VueClashMimoV2、数据 ~/Library/Application Support/VueClashMimoV2/、日志 logs/{core,error,traffic}.log、端口 45617/19091/1054/热更新46619。闲置不起内核；关代理停内核。错误不弹红框，只写 error.log。首次启动仅复制 V1 订阅 URL 并自己下载，其余互不共享。
+V2 独立：工程 ~/Desktop/VueClashMimoV2、数据 ~/Library/Application Support/VueClashMimoV2/、日志 logs/{core,error,traffic}.log、端口 45617/19091/1054/热更新46619。内核常驻（有订阅就起，关代理/TUN不杀，退出/删光订阅才停，约38MB换稳定）。错误不弹红框，只写 error.log。首次启动仅复制 V1 订阅 URL 并自己下载，其余互不共享。
 
 ## 版本号 / 检查更新 / DMG（2026-12-21）
 - 当前版本 v2.0.0，唯一来源 `package.json` 的 `version`，与 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处必须一致；界面显示版本号。
@@ -143,3 +143,43 @@ V2 独立：工程 ~/Desktop/VueClashMimoV2、数据 ~/Library/Application Suppo
 - 开代理失败处理：先起内核、成功才写系统代理；内核启动瞬时失败自动重试一次，端口被占直接报冲突；任何一步失败回滚系统代理并在开关下方显示原因，详情记 error.log，不会留系统代理指向没在跑的内核。
 
 // 2026-12-21 全量审计优化：P0 闲置轮询不再拉起内核（仅代理/TUN开时自愈）、测速/接管失败界面可见、UUID安全切片、系统代理缓存5s。
+
+- 2026-12-21 GitHub 完整入库：二进制资产（brand-v2.png, src/cat.png, src-tauri/icons/32x32.png, src-tauri/icons/64x64.png, src-tauri/icons/128x128.png, src-tauri/icons/128x128@2x.png, src-tauri/icons/icon.png, src-tauri/icons/icon.icns, src-tauri/icons/icon.ico）以 base64 文本存 `assets/*.b64`，`node scripts/restore-assets.mjs` 还原并校验 sha256；`npm run pack` 自动先还原。fresh clone 可直接打包。
+
+- TUN/接管确认使用应用内弹框（Tauri 的 window.confirm 不弹框）；点 TUN 后 core.log 应出现「TUN 开关请求：开启」，随后弹管理员授权。复测前先关 Clash Verge，避免抢系统代理/DNS。
+
+- 2026-12-21 TUN 提权启动不用 nohup（无终端会退出），改 perl setsid 脱离会话；内核启动互斥，防轮询与 TUN 通道并发双启动。
+
+- 2026-12-21 窗口紧凑：默认 980×660、最小 880×600，侧栏176px，菜单16px/44px，首页卡片收紧，结构不变。界面热更新，窗口默认尺寸需打包生效。
+
+- 2026-12-21 首页代理 IP 卡与内核卡上下边框对齐：两卡同放首页网格第 3 行，节点卡跨 1-2 行，宽窗下顶/底边严格同线。
+
+- 2026-12-21 TUN 特权助手（对标 Clash Verge 的 LaunchDaemon helper）：首次开启 TUN 输一次管理员密码，把助手装到 `/Library/PrivilegedHelperTools/com.guoyuan.vueclashmimo.helper` 并写 `/etc/sudoers.d/vueclashmimo` 免密规则（visudo 校验）；之后 TUN 开/关都走助手，不再弹密码。助手只接受 start/stop/status，严格校验 mihomo 内核文件名与本应用配置/日志目录。卸载助手：`sudo rm /Library/PrivilegedHelperTools/com.guoyuan.vueclashmimo.helper /etc/sudoers.d/vueclashmimo`。
+
+- 2026-12-21 TUN 残留内核端口冲突：关 TUN 后 root 内核异步退出、端口未释放就恢复系统代理起新内核，会报 45617/19091/1054 端口冲突。修复：stop 等端口真正释放（最多 5 秒）才返回；起内核遇端口被占先自动回收自己的残留内核（特权助手免密 stop，或 lsof 核实为本应用 mihomo 才 kill），回收成功继续启动，不再让用户 Cmd+Q 猜。
+
+- TUN：特权助手已安装后开/关零密码（同Clash Verge装助手一次）；启动后日志验证「TUN 已接管数据包：虚拟网卡 utunX，默认路由走 utunX」才算真接管（验证地址 198.19.0.1，跟 V2 fake-ip 段一致，不是 198.18.0.1）。
+- TUN关闭自动恢复系统代理时，内核启动互斥的等待者会接手启动，不再误报“内核正在启动中”。
+- 2026-12-21 TUN 对标 Clash Verge 源码（feat/proxy.rs toggle_tun_mode 只 patch enable_tun_mode，feat/effects.rs Tun=>ClashConfig 热重载，core/service.rs 特权服务常驻 root 内核）：V2 root 内核常驻后，TUN 开/关只写配置+PUT /configs 热重载，不杀内核、不撞端口、系统代理不断；只有普通内核首次开 TUN 才换 root 内核一次。
+
+- 2026-12-21 抄 Clash Verge 实现优势（分析文档6条）：①RunState 状态机单一事实源（src-tauri/src/runstate.rs，模式/代理意愿/TUN/启停互斥/代次只记一处，state 接口带 runState）；②配置事务（config_tx.rs：生成→mihomo -t 校验→原子落盘备份 .bak→热重载→失败回滚旧配置，指纹缓存不重跑校验）；③内核常驻（启动即起、关代理/TUN/测速/让出都不杀、轮询自愈，退出或删光订阅才停）；④拆模块（后端 runstate/config_tx/ipc，前端六页+ConfirmDialog 组件）；⑤IPC 类型化（ipc.rs：44 通道表、bool/string 类型化参数、稳定错误码进 error.log）；⑥真机点测清单 docs/真机点测清单.md。单测 29/29、cargo check aarch64 零警告、build/render PASS；Rust 需打包真机验证。
+
+- 2026-12-21 规则页接线：加规则输入框+添加/恢复已删按钮、每行删除按钮（后端通道早有、界面未挂入口，点测清单核对时发现）。界面热更新。
+
+- 2026-12-22 接管前验证：开系统代理先 https 测速验当前节点真通，不通换活节点，无活节点不接管、保留原代理设置；测速 URL 改 https（http 被供应商劫持假活）；真实 dial 超时强制换节点。
+
+- TUN 端口回收：19091 TIME_WAIT 不误判占用（连接探测），残留内核多轮回收自动恢复不报错。
+- 2026-12-22 CV TUN逐行对照修复：特权助手已装后内核恒以管理员权限常驻（同CV Service Ready恒Service），TUN开/关只热重载配置、永不换内核，残留端口冲突不再产生；助手脚本v2可认领/停止pidfile丢失的本应用mihomo残留（新装助手生效，已装旧助手不强制重装、不弹密码）。Rust改动需打包真机验证。
+
+- 2026-12-22 三者独立（对标 Clash Verge feat/proxy.rs+effects.rs）：内核打开软件就启动、退出才停（无订阅以直连空配置常驻，删光订阅只热重载）；系统代理开关只写 OS 指向；TUN 开关只改 tun.enable 热重载。开/关 TUN 绝不自动打开/关闭系统代理，关系统代理/TUN 都不杀内核。
+
+- 2026-12-22 首页当前节点/代理 IP 右侧空白减小：右列内容短（节点名/IP/服务商左对齐），原 1.75fr 在 980 窗约 502px、右半边空；改两列 1.18fr/1.32fr，右列约 409px（-93px），宽度匀给左列系统代理/代理模式/内核（两端对齐能填满）；代理 IP 与内核上下边框对齐不变。界面热更新，无需打包。
+
+- 2026-12-22 查代理 IP 启动竞态修复：打开软件界面立刻查 IP、内核还在拉起（root 常驻约 5 秒）时，不再报「内核未运行」假失败；proxy_info 先 ensure_core 等内核起来再查，拉起失败才报真实原因。Rust 改动需打包。
+
+- 2026-12-22 六页系统性紧凑（用户：6个菜单页都太大）：只收 padding/gap/字号/行高/按钮开关/列表行高一档，结构/颜色/延迟浅色不变。正文 15→14px、页头 58→46px/标题 21→18px、页面边距 8/10→6/8px、侧栏菜单 16px/44px→15px/38px（宽176不变）、开关 46×28→42×25、首页卡片 10/13→8/11px、节点卡高 56→48px、规则行 44→36px、设置行 padding 5/8→4/7px、日志 13px/1.7→12.5px/1.55 且列表高改按窗口算（calc(100vh-205px)，规则 calc(100vh-190px)）。首页列宽 1.18/1.32fr、代理 IP 与内核同行上下对齐不变；880 最小窗品牌名收至 12px/图标26px，不再超侧栏边框。界面热更新，无需打包。
+- 2026-12-22 12:02 真机四项修复：TUN 接管验证认 macOS 分流路由（0/1+128.0/1 走 utun，default 仍走 en1 是正常）；自动换节点落盘、重启不选回死节点，root 内核 dial 超时靠尾随 core.log 触发换节点，查 IP 失败也主动换；开系统代理前真流量查出口 IP 验证节点（测速活≠真通）；系统代理被外部关闭不抢回（对标 CV guard 默认关）；root 内核存活 kill -0 真检查。Rust 改动需打包。
+- 2026-12-22 桌面权限框根治（二）：热更新改数据目录后仍弹「访问桌面」，真凶是 core_bin/geo 查找无条件先探 env!("CARGO_MANIFEST_DIR")/../core——该路径编译时烘焙为 ~/Desktop/VueClashMimoV2/core，每次启动 exists() 探桌面就弹 TCC，且实际用的是桌面源码里的内核而非包内内核。已改 dev_core_dir() 只在 debug 构建返回该路径，release 恒 None、只用包内 resource_dir 内核/geo，兜底指向数据目录。Rust 改动需打包，启动不应再弹访问桌面。
+
+- 2026-12-22 TUN 不弹框：点 TUN 开关直接开/关，不再弹应用内确认框（首页/设置页同一 toggleTun）；系统代理被占用时的接管确认框保留。首次安装特权助手仍需输一次系统管理员密码（系统框），之后零密码。界面热更新，无需打包。
+- 2026-12-22 TUN 接管验证再修（看 error.log 最新错误）：12:14 真机 TUN 已接管（utun7 分流路由+198.19.0.1 流量进内核）仍被判失败回滚。根因 route-exclude-address 排除 127/8 时 mihomo 把分流路由拆成 1、2/7、4/6、8/5、16/4、32/3、64/2、128.0/1 多条，只认 0/1+128.0/1 两条验不过。判定改按走 utun 路由覆盖地址空间 >=90%（真机约 99.6%），并查 route get 8.8.8.8 界面；失败日志带 12 行路由证据。Rust 改动需打包。同期日志：查 IP 502 触发自动换到美国硅谷8 后 12:14:50 查到出口 IP，系统代理接管前真流量验证通过——那两项已通。

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use crate::runstate::RunState;
 
 pub struct Shared {
     state: Value,
@@ -20,10 +21,8 @@ pub struct Shared {
     core: Option<Child>,
     core_pid: u32,
     core_started_at: i64,
-    core_elevated: bool,
-    core_stopping: bool,
+    run: RunState, // 单一事实源：模式/代理意愿/TUN/启停互斥/代次（runstate.rs）
     quitting: bool,
-    desired_running: bool,
     we_set_proxy: bool,
     prev_snapshot: Option<Value>,
     ip_check_port: u16,
@@ -48,6 +47,8 @@ pub struct Shared {
     last_error_log_key: String,
     last_error_log_at: i64,
     pending_focus: bool, // 第二实例请求聚焦时主窗口还没建好，先记下，setup 后补聚焦
+    config_fingerprint: u64, // 上次 mihomo -t 校验通过的配置指纹，没变不重跑校验
+    core_log_offset: u64, // root 内核日志直写 core.log，轮询尾随读新增行查 dial 超时（u64::MAX=未初始化）
 }
 pub type SharedState = Arc<Mutex<Shared>>;
 
@@ -280,16 +281,30 @@ fn seed_subscriptions_from_v1() -> (Vec<Value>, Option<Value>, Vec<String>) {
 fn load_state_recover() -> (Value, Vec<String>) {
     let mut recovered = Vec::new();
     let mut state = default_state();
-    if let Ok(text) = std::fs::read_to_string(state_file()) {
-        if let Ok(st) = serde_json::from_str::<Value>(&text) { state = st; }
-    } else {
-        let (list, current, from) = seed_subscriptions_from_v1();
-        if !list.is_empty() {
-            if let Some(o) = state.as_object_mut() {
-                o.insert("subscriptions".into(), Value::Array(list));
-                if let Some(c) = current { o.insert("currentSubId".into(), c); }
+    match std::fs::read_to_string(state_file()) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(st) if st.is_object() => state = st,
+            _ => {
+                // state.json 半截/损坏：绝不能静默用默认配置覆盖丢掉用户订阅与设置，
+                // 先把损坏文件备份出来并在日志/界面提示，再以默认值继续启动
+                let src = state_file();
+                let bak = src.with_extension(format!("json.corrupt-{}", std::process::id()));
+                let note = match std::fs::copy(&src, &bak) {
+                    Ok(_) => format!("state.json 损坏无法解析，已备份到 {} 并重置为默认配置", bak.display()),
+                    Err(_) => "state.json 损坏无法解析，且备份失败，已重置为默认配置".to_string(),
+                };
+                recovered.push(note);
             }
-            recovered = from;
+        },
+        Err(_) => {
+            let (list, current, from) = seed_subscriptions_from_v1();
+            if !list.is_empty() {
+                if let Some(o) = state.as_object_mut() {
+                    o.insert("subscriptions".into(), Value::Array(list));
+                    if let Some(c) = current { o.insert("currentSubId".into(), c); }
+                }
+                recovered = from;
+            }
         }
     }
     let mut merged = default_state();
@@ -656,9 +671,12 @@ fn build_config(shared: &SharedState) -> Result<Value, String> {
         }
     }
     if proxies.is_empty() {
-        return Err(if !unsupported.is_empty() {
-            format!("订阅节点协议内核都不支持：{}", unsupported.join("、"))
-        } else { "所有订阅里都没有节点，格式不对".into() });
+        // 内核与订阅独立（对标 CV：打开软件就起内核）：无订阅/无节点也生成
+        // 只有 DIRECT 的空配置常驻，导入订阅后热重载换真节点，不杀内核。
+        if !unsupported.is_empty() {
+            push_log(shared, &format!("level=warning 订阅节点协议内核都不支持：{}，内核以直连空配置常驻", unsupported.join("、")));
+        }
+        all_names.push("DIRECT".into());
     }
     let us: Vec<String> = all_names.iter().filter(|n| is_us_node(n)).cloned().collect();
     let hk: Vec<String> = all_names.iter().filter(|n| is_hk_node(n)).cloned().collect();
@@ -668,9 +686,9 @@ fn build_config(shared: &SharedState) -> Result<Value, String> {
     let mut smart_groups = vec![
         json!({"name":"全球智能","type":"select","proxies": if smart_pool.is_empty() { all_names.clone() } else { smart_pool },"disable-udp":false}),
         json!({"name":"香港智能","type":"url-test","proxies": if hk.is_empty() { all_names.clone() } else { hk },
-          "url":"http://www.gstatic.com/generate_204","interval":300,"tolerance":50,"lazy":false,"disable-udp":false}),
+          "url":"https://www.gstatic.com/generate_204","interval":300,"tolerance":50,"lazy":false,"disable-udp":false}),
         json!({"name":"AI专用","type":"url-test","proxies": if us.is_empty() { all_names.clone() } else { us },
-          "url":"http://www.gstatic.com/generate_204","interval":300,"tolerance":50,"lazy":false,"disable-udp":false}),
+          "url":"https://www.gstatic.com/generate_204","interval":300,"tolerance":50,"lazy":false,"disable-udp":false}),
     ];
     for g in groups.iter_mut() {
         if let Some(arr) = g.get_mut("proxies").and_then(|v| v.as_array_mut()) {
@@ -705,37 +723,88 @@ fn build_config(shared: &SharedState) -> Result<Value, String> {
     }
     Ok(cfg)
 }
+// 开发期工程 core/ 目录。CARGO_MANIFEST_DIR 是编译机上的源码路径（用户机上
+// = ~/Desktop/VueClashMimoV2/src-tauri），release 包里绝不能碰：桌面是 macOS
+// TCC 保护目录，每次启动 exists() 探它就弹「访问桌面文件夹」，adhoc 签名每次
+// 打包身份都变、永远记不住授权。只许 debug 构建（tauri dev）用，release 只用
+// 包内 resource_dir 的内核/geo。
+#[cfg(debug_assertions)]
+fn dev_core_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("core"))
+}
+#[cfg(not(debug_assertions))]
+fn dev_core_dir() -> Option<PathBuf> { None }
 fn core_bin(app: &Option<AppHandle>) -> PathBuf {
     let name = if cfg!(target_os = "macos") { "mihomo-darwin-arm64" } else if cfg!(target_os = "windows") { "mihomo-windows-amd64.exe" } else { "mihomo-linux-amd64" };
-    // 开发期：工程 core/ 目录（从 src-tauri 上级找）
-    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("core").join(name);
-    if dev.exists() { return dev; }
+    if let Some(dev) = dev_core_dir() {
+        let p = dev.join(name);
+        if p.exists() { return p; }
+    }
     if let Some(app) = app {
         if let Ok(res) = app.path().resource_dir() {
             let p = res.join("core").join(name);
             if p.exists() { return p; }
         }
     }
-    dev
+    // 兜底也绝不回桌面源码路径：指向数据目录不存在的内核，错误如实暴露
+    data_dir().join("mihomo").join(name)
 }
 fn write_config(shared: &SharedState) -> Result<PathBuf, String> {
-    let (has_sub, app) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.app.clone()) };
-    if !has_sub { return Err("还没有导入订阅链接".into()); }
+    let app = { let sh = shared.lock().unwrap(); sh.app.clone() };
     let dir = data_dir().join("mihomo");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // Geo 数据库随包带
     for f in ["geoip.dat", "geosite.dat"] {
         let dest = dir.join(f);
         if dest.exists() { continue; }
-        let mut candidates = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("core").join("geo").join(f)];
+        let mut candidates: Vec<PathBuf> = dev_core_dir().map(|d| d.join("geo").join(f)).into_iter().collect();
         if let Some(app) = &app {
             if let Ok(res) = app.path().resource_dir() { candidates.push(res.join("core").join("geo").join(f)); }
         }
         for src in candidates { if src.exists() { let _ = std::fs::copy(&src, &dest); break; } }
     }
+    // 配置事务（抄 Clash Verge executor）：生成→写临时文件→mihomo -t 校验→
+    // 原子落盘（旧配置备份 .bak）。校验不过旧配置原样不动，内核继续跑旧的，永不写坏。
     let cfg = build_config(shared)?;
-    std::fs::write(dir.join("config.yaml"), to_yaml(&cfg)).map_err(|e| e.to_string())?;
+    let text = to_yaml(&cfg);
+    let fp = crate::config_tx::fingerprint(&text);
+    let tmp = crate::config_tx::tmp_path(&dir);
+    std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+    let cached = shared.lock().unwrap().config_fingerprint;
+    if fp != cached {
+        let bin = core_bin(&app);
+        if bin.exists() {
+            let out = Command::new(&bin).args(crate::config_tx::validate_args(&dir, &tmp)).output();
+            match out {
+                Ok(o) if o.status.success() => { shared.lock().unwrap().config_fingerprint = fp; }
+                Ok(o) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    let detail = crate::config_tx::tail_lines(&String::from_utf8_lossy(&o.stderr), 3);
+                    let detail = if detail.is_empty() { crate::config_tx::tail_lines(&String::from_utf8_lossy(&o.stdout), 3) } else { detail };
+                    return Err(format!("配置校验没通过（mihomo -t），旧配置未动、内核继续跑旧配置：{}", detail));
+                }
+                Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(format!("配置校验跑不起来，旧配置未动：{}", e)); }
+            }
+        }
+    }
+    crate::config_tx::commit_atomic(&dir, &tmp)?;
     Ok(dir)
+}
+/// 配置事务提交：校验落盘后热重载；热重载失败回滚 .bak 并重载旧配置，网络不断。
+fn reload_config_tx(shared: &SharedState) -> Result<(), String> {
+    write_config(shared)?;
+    match core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()}))) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let dir = data_dir().join("mihomo");
+            if crate::config_tx::rollback(&dir) {
+                shared.lock().unwrap().config_fingerprint = 0;
+                let _ = core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})));
+                push_log(shared, &format!("level=error 配置热重载失败，已回滚旧配置并重载：{}", e));
+            }
+            Err(format!("配置热重载失败，已回滚旧配置：{}", e))
+        }
+    }
 }
 fn static_proxies(state: &Value) -> Value {
     let mut proxies = Map::new();
@@ -873,8 +942,29 @@ fn classify_delay_response(status: u16, body: &Value) -> Result<u64, String> {
     }
 }
 fn core_running(shared: &SharedState) -> bool {
+    // root 内核不能只看 pid 记录：进程死了 pid 还在，界面假报运行中、轮询也不自愈。
+    // kill -0 探活：成功或 Operation not permitted（root 进程）都算活，No such process 算死。
+    let (elevated, pid) = { let sh = shared.lock().unwrap(); (sh.run.elevated, sh.core_pid) };
+    if elevated {
+        if pid == 0 { return false; }
+        #[cfg(target_os = "macos")]
+        {
+            let out = Command::new("/bin/kill").args(["-0", &pid.to_string()]).output();
+            let alive = match out {
+                Ok(o) if o.status.success() => true,
+                Ok(o) => String::from_utf8_lossy(&o.stderr).contains("Operation not permitted"),
+                Err(_) => true, // 探活工具本身跑不起来时不误判内核死
+            };
+            if !alive {
+                let mut sh = shared.lock().unwrap();
+                if sh.core_pid == pid { sh.core_pid = 0; sh.core_started_at = 0; sh.run.elevated = false; }
+            }
+            return alive;
+        }
+        #[cfg(not(target_os = "macos"))]
+        return true;
+    }
     let mut sh = shared.lock().unwrap();
-    if sh.core_elevated { return sh.core_pid > 0; }
     match sh.core.as_mut() {
         Some(child) => match child.try_wait() { Ok(None) => true, _ => { sh.core = None; sh.core_pid = 0; sh.core_started_at = 0; false } },
         None => false,
@@ -1045,10 +1135,14 @@ fn set_terminal_env(shared: &SharedState, on: bool) -> String {
         MARK, port, port, port, MARK_END);
     for f in [home_dir().join(".zshrc"), home_dir().join(".bashrc")] {
         let mut txt = std::fs::read_to_string(&f).unwrap_or_default();
-        if let (Some(a), Some(b)) = (txt.find(MARK), txt.find(MARK_END)) {
-            let end = b + MARK_END.len();
-            let end = if txt[end..].starts_with('\n') { end + 1 } else { end };
-            txt.replace_range(a..end, "");
+        // 必须从 MARK 之后找 MARK_END：文件被手工改坏（END 出现在 START 之前）时
+        // 旧的 txt.find(MARK_END) 得到 b < a，replace_range(a..end) 会直接 panic 崩掉主进程
+        if let Some(a) = txt.find(MARK) {
+            if let Some(rel) = txt[a..].find(MARK_END) {
+                let end = a + rel + MARK_END.len();
+                let end = if txt[end..].starts_with('\n') { end + 1 } else { end };
+                txt.replace_range(a..end, "");
+            }
         }
         if on {
             if !txt.is_empty() && !txt.ends_with('\n') { txt.push('\n'); }
@@ -1060,7 +1154,7 @@ fn set_terminal_env(shared: &SharedState, on: bool) -> String {
 }
 
 fn delay_one_result(name: &str, timeout: u64) -> Result<u64, String> {
-    let path = format!("/proxies/{}/delay?url={}&timeout={}", url_encode(name), url_encode("http://www.gstatic.com/generate_204"), timeout);
+    let path = format!("/proxies/{}/delay?url={}&timeout={}", url_encode(name), url_encode("https://www.gstatic.com/generate_204"), timeout);
     // 传输层失败（内核未起/端口冲突/内核中途退出）是基础设施错误，不是节点 Timeout
     let (status, body) = http_local_status("GET", &path, None, 8000)
         .map_err(|e| format!("测速时内核接口失败（{}），未记 Timeout", e))?;
@@ -1090,13 +1184,13 @@ fn delay_all(names: Vec<String>) -> (Value, Vec<String>) {
     let errs = Arc::try_unwrap(infra).map(|m| m.into_inner().unwrap()).unwrap_or_default();
     (Value::Object(map), errs)
 }
-fn pick_fastest_alive(shared: &SharedState) -> Option<(String, u64)> {
+fn pick_fastest_alive_excluding(shared: &SharedState, exclude: &str) -> Option<(String, u64)> {
     let p = core_api("GET", "/proxies", None).ok()?;
     let proxies = p.get("proxies")?.as_object()?.clone();
     let names: Vec<String> = proxies.values()
         .filter(|x| x.get("all").is_none())
         .filter_map(|x| x.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
-        .filter(|n| !["DIRECT", "REJECT", "GLOBAL", "PROXY"].contains(&n.as_str())).collect();
+        .filter(|n| !["DIRECT", "REJECT", "GLOBAL", "PROXY"].contains(&n.as_str()) && n.as_str() != exclude).collect();
     if names.is_empty() { return None; }
     let (delays, _infra) = delay_all(names); // 基础设施失败的节点不在表里，不会被误选/误判
     let mut alive: Vec<(String, u64)> = delays.as_object().map(|o| o.iter()
@@ -1121,6 +1215,22 @@ fn pick_fastest_alive(shared: &SharedState) -> Option<(String, u64)> {
         }
     }
     let _ = core_api("PUT", "/proxies/GLOBAL", Some(&json!({"name": "PROXY"})));
+    // 自动切换必须落盘：只改内核 API 选择，重启后 apply_selection 会把 state 里
+    // 旧的死节点又选回去（真机 2026-12-22：11:54 换到硅谷8 查 IP 成功，
+    // 11:59 root 常驻重启后选回美国硅谷，之后全 dial 超时）。
+    {
+        let mut sh = shared.lock().unwrap();
+        if let Some(grp) = proxies.values().find(|g| {
+            let all: Vec<String> = g.get("all").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+            all.contains(&name) && g.get("name").and_then(|v| v.as_str()).map(|n| sub_names.contains(&n.to_string())).unwrap_or(false)
+        }).and_then(|g| g.get("name").and_then(|v| v.as_str()).map(|x| x.to_string())) {
+            if let Some(o) = sh.state.as_object_mut() {
+                o.insert("selectedGroup".into(), json!(grp));
+                o.insert("selectedNode".into(), json!(name));
+            }
+            save_state(&sh.state);
+        }
+    }
     Some((name, delay))
 }
 fn maybe_switch_on_timeout(shared: &SharedState, line: &str, level: &str) {
@@ -1128,13 +1238,28 @@ fn maybe_switch_on_timeout(shared: &SharedState, line: &str, level: &str) {
     let lower = line.to_lowercase();
     if !(lower.contains("dial proxy") || lower.contains("dial global")) { return; }
     if !(lower.contains("timeout") || lower.contains("deadline exceeded")) { return; }
+    trigger_node_switch(shared);
+}
+// 真实流量 dial 超时/查 IP 502 时强制换节点（30 秒冷却防抖）。
+// 注意 root 内核日志直写 core.log 不过 push_log，靠 polling_loop 尾随文件喂进来；
+// 查 IP 失败也直接触发，不等日志。
+fn trigger_node_switch(shared: &SharedState) {
     {
         let mut sh = shared.lock().unwrap();
         if sh.node_switching || now_ms() - sh.node_switch_at < 30000 { return; }
         sh.node_switching = true; sh.node_switch_at = now_ms();
     }
     let shared2 = shared.clone();
+    // 守卫 Drop 复位：线程内任何 panic 也会把 node_switching 清掉，
+    // 否则标志永久为 true，之后自动切换节点全部被 30 秒冷却判断直接 return
+    struct SwitchGuard(SharedState);
+    impl Drop for SwitchGuard {
+        fn drop(&mut self) {
+            if let Ok(mut sh) = self.0.lock() { sh.node_switching = false; }
+        }
+    }
     std::thread::spawn(move || {
+        let _guard = SwitchGuard(shared2.clone());
         let result = (|| -> Option<()> {
             let p = core_api("GET", "/proxies", None).ok()?;
             let mut cur = p.get("proxies")?.get("PROXY")?.get("now")?.as_str()?.to_string();
@@ -1144,20 +1269,15 @@ fn maybe_switch_on_timeout(shared: &SharedState, line: &str, level: &str) {
                     _ => break,
                 }
             }
-            // 基础设施失败（内核接口连不上）不算节点超时，不切换、不记 Timeout
-            match delay_one_result(&cur, 3000) {
-                Ok(d) if d > 0 => return Some(()), // 当前节点还活，不切
-                Ok(_) => {}
-                Err(e) => { push_log(&shared2, &format!("level=error 自动切换判定失败（{}），未切换", e)); return Some(()); }
-            }
-            match pick_fastest_alive(&shared2) {
+            // 真实流量已 dial 超时：不再用测速「还活」否决切换（2026-12-22 实测节点测速 336ms
+            // 但真实 dial 全超时、接管后全机没网）。强制换到其它 https 测速活的节点。
+            match pick_fastest_alive_excluding(&shared2, &cur) {
                 Some((name, delay)) => push_log(&shared2, &format!("节点超时已自动切换到 {}（延迟 {}ms）", name, delay)),
                 None => push_log(&shared2, "level=error 节点超时且无可用节点可切换，看日志文件"),
             }
             Some(())
         })();
         let _ = result;
-        shared2.lock().unwrap().node_switching = false;
     });
 }
 fn apply_selection(shared: &SharedState) {
@@ -1182,7 +1302,12 @@ fn apply_selection(shared: &SharedState) {
     }
 }
 fn port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() { return true; }
+    // bind 失败不等于有人监听：控制口 19091 刚关连接会进 TIME_WAIT 约 30 秒，
+    // 无 SO_REUSEADDR 的 bind 必失败，但新内核能正常监听。真机只报 19091 冲突、
+    // lsof 查无监听就是这个误判。连接探测：连得上才算真占用，连不上（拒绝）算空闲。
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err()
 }
 fn udp_port_free(port: u16) -> bool {
     std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
@@ -1191,23 +1316,254 @@ fn port_conflict_error(occupied: &[u16]) -> String {
     format!("端口冲突：{} 已被占用（可能是另一个 VueClashMimoV2 或残留内核还在运行），内核未启动；先 Cmd+Q 完全退出旧版再试",
         occupied.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("、"))
 }
+fn occupied_core_ports(shared: &SharedState) -> Vec<u16> {
+    let mixed = state_port(shared) as u16;
+    let mut occupied: Vec<u16> = Vec::new();
+    for p in [mixed, CONTROL_PORT] {
+        if !port_free(p) && !occupied.contains(&p) { occupied.push(p); }
+    }
+    if !udp_port_free(DNS_PORT) && !occupied.contains(&DNS_PORT) { occupied.push(DNS_PORT); }
+    occupied
+}
+// kill 是异步的：root TUN 内核收到信号后还要拆虚拟网卡，端口几秒后才释放。
+// 不等释放就起新内核/恢复系统代理，必然报 45617/19091/1054 端口冲突（真机 23:15 实证）。
+fn wait_ports_free(shared: &SharedState, secs: u64) -> bool {
+    let start = Instant::now();
+    loop {
+        if occupied_core_ports(shared).is_empty() { return true; }
+        if start.elapsed() > Duration::from_secs(secs) { return occupied_core_ports(shared).is_empty(); }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+// 端口被占先回收自己的残留内核，不要直接报冲突让用户 Cmd+Q：
+// 1) 特权助手 stop（免密，杀 pidfile 记录的 root TUN 内核）；
+// 2) lsof 找监听本应用专属端口的进程，命令行确属本应用 mihomo 才 kill（同用户直接杀，
+//    root 残留且助手不可用才 osascript 提权杀一次）。V1/Clash Verge 端口不同，不会误杀。
+fn reclaim_stale_core(shared: &SharedState, occupied: &[u16]) -> bool {
+    push_log(shared, &format!("level=warning 端口 {} 被占，先回收残留内核再启动",
+        occupied.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("、")));
+    let (ok, _) = run_cmd("/usr/bin/sudo", &["-n", TUN_HELPER_PATH, "stop"]);
+    if ok && wait_ports_free(shared, 5) {
+        push_log(shared, "残留 TUN 内核已由特权助手停止，端口已释放");
+        return true;
+    }
+    // 多轮回收：TERM 后等释放，没退再 KILL；root 残留每轮再请助手 stop（免密）
+    for round in 0..3 {
+        if occupied_core_ports(shared).is_empty() { break; }
+        let _ = run_cmd("/usr/bin/sudo", &["-n", TUN_HELPER_PATH, "stop"]);
+        for p in occupied {
+            if *p == DNS_PORT { continue; }
+            let (_, out) = run_cmd("/usr/sbin/lsof", &["-nP", &format!("-iTCP:{}", p), "-sTCP:LISTEN", "-t"]);
+            for line in out.lines() {
+                let pid: u32 = match line.trim().parse() { Ok(v) if v > 0 => v, _ => continue };
+                let (_, cmd) = run_cmd("/bin/ps", &["-p", &pid.to_string(), "-o", "command="]);
+                if !cmd.contains("mihomo") || !cmd.contains("VueClashMimoV2") {
+                    push_log(shared, &format!("level=warning 端口 {} 占用进程 pid={} 不是本应用内核，未动它：{}", p, pid, cmd.trim()));
+                    continue;
+                }
+                push_log(shared, &format!("回收残留内核 pid={}（端口 {}，第{}轮）", pid, p, round + 1));
+                // root 残留只能靠特权助手 stop（上面已试）；绝不回退 osascript 弹密码
+                if round < 2 { let _ = run_cmd("/bin/kill", &[&pid.to_string()]); }
+                else { let _ = run_cmd("/bin/kill", &["-9", &pid.to_string()]); }
+            }
+        }
+        if wait_ports_free(shared, 4) { break; }
+    }
+    if wait_ports_free(shared, 5) {
+        push_log(shared, "残留内核已回收，端口已释放");
+        true
+    } else {
+        false
+    }
+}
+// TUN 特权助手（对标 Clash Verge 的 LaunchDaemon helper）：首次开启 TUN 时输一次管理员密码，
+// 把 root 助手脚本装到 /Library/PrivilegedHelperTools + sudoers 免密规则；之后 TUN 开/关
+// 都走 sudo -n 助手，不再弹密码（比指纹还省一步）。助手只接受 start/stop/status，
+// 且严格校验内核文件名、配置目录、日志路径，pidfile 记录的进程名含 mihomo 才 kill。
+const TUN_HELPER_PATH: &str = "/Library/PrivilegedHelperTools/com.guoyuan.vueclashmimo.helper";
+const TUN_HELPER_SCRIPT: &str = r#"#!/bin/sh
+# com.guoyuan.vueclashmimo.helper v2 - VueClashMimoV2 TUN privileged helper
+PIDFILE=/var/run/com.guoyuan.vueclashmimo.tun.pid
+alive_pid() {
+  [ -f "$PIDFILE" ] || return 1
+  pid=$(cat "$PIDFILE" 2>/dev/null)
+  case "$pid" in ''|*[!0-9]*) return 1;; esac
+  cmd=$(/bin/ps -p "$pid" -o command= 2>/dev/null) || return 1
+  case "$cmd" in *mihomo*) echo "$pid"; return 0;; *) return 1;; esac
+}
+scan_pids() {
+  /bin/ps -axo pid=,command= | /usr/bin/awk '$0 ~ /[m]ihomo/ && $0 ~ /[V]ueClashMimoV2/ {print $1}'
+}
+case "$1" in
+  status)
+    if pid=$(alive_pid); then echo "running $pid v2"; else echo "stopped v2"; fi
+    ;;
+  start)
+    bin="$2"; dir="$3"; log="$4"
+    case "$bin" in */mihomo-*) ;; *) echo "bad bin" >&2; exit 2;; esac
+    case "$dir" in */Library/Application\ Support/VueClashMimoV2/mihomo) ;; *) echo "bad dir" >&2; exit 2;; esac
+    case "$log" in */Library/Application\ Support/VueClashMimoV2/logs/core.log) ;; *) echo "bad log" >&2; exit 2;; esac
+    [ -x "$bin" ] || { echo "bin not executable" >&2; exit 2; }
+    if pid=$(alive_pid); then echo "$pid"; exit 0; fi
+    # pidfile 丢失的残留 root 内核：认领它而不是再起一个撞端口（配置由 App 热重载同步）
+    for pid in $(scan_pids); do echo "$pid" > "$PIDFILE"; echo "$pid"; exit 0; done
+    /usr/bin/perl -e 'use POSIX qw(setsid); setsid(); exec @ARGV' "$bin" -d "$dir" >> "$log" 2>&1 < /dev/null &
+    pid=$!
+    echo "$pid" > "$PIDFILE"
+    echo "$pid"
+    ;;
+  stop)
+    if pid=$(alive_pid); then /bin/kill "$pid" 2>/dev/null; fi
+    # pidfile 丢失的残留也一并停：只杀命令行含本应用目录的 mihomo，不误杀 V1/Clash Verge
+    for pid in $(scan_pids); do /bin/kill "$pid" 2>/dev/null; done
+    rm -f "$PIDFILE"
+    echo ok
+    ;;
+  *) echo "usage: start|stop|status" >&2; exit 2;;
+esac
+"#;
+fn tun_helper_ready() -> bool {
+    Path::new(TUN_HELPER_PATH).exists() && run_cmd("/usr/bin/sudo", &["-n", TUN_HELPER_PATH, "status"]).0
+}
+// Ok(true)=助手可用；Ok(false)=安装后仍不可用，调用方回退旧 osascript 提权；
+// Err=用户取消授权，调用方直接报错，不要再弹第二次密码框
+fn ensure_tun_helper(shared: &SharedState) -> Result<bool, String> {
+    if tun_helper_ready() { return Ok(true); }
+    let user = std::env::var("USER").unwrap_or_default();
+    if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+        return Ok(false);
+    }
+    let tmp = data_dir().join("tun-helper.tmp.sh");
+    if let Some(d) = tmp.parent() { let _ = std::fs::create_dir_all(d); }
+    if std::fs::write(&tmp, TUN_HELPER_SCRIPT).is_err() { return Ok(false); }
+    let q = format!("'{}'", tmp.to_string_lossy().replace('\'', "'\\''"));
+    let shell_cmd = format!(
+        "mkdir -p /Library/PrivilegedHelperTools && cp {q} {h} && chown root:wheel {h} && chmod 755 {h} && printf '%s ALL=(root) NOPASSWD: %s\\n' '{user}' '{h}' > /etc/sudoers.d/vueclashmimo && chown root:wheel /etc/sudoers.d/vueclashmimo && chmod 440 /etc/sudoers.d/vueclashmimo && /usr/sbin/visudo -cf /etc/sudoers.d/vueclashmimo",
+        q = q, h = TUN_HELPER_PATH, user = user);
+    let script = format!("do shell script {} with administrator privileges", serde_json::to_string(&shell_cmd).unwrap());
+    let (ok, out) = run_cmd("osascript", &["-e", &script]);
+    let _ = std::fs::remove_file(&tmp);
+    if !ok {
+        push_log(shared, "level=error TUN 特权助手安装授权被取消或失败");
+        return Err("TUN 管理员授权被取消或失败，未开启虚拟网卡".into());
+    }
+    let _ = out;
+    if tun_helper_ready() {
+        push_log(shared, "TUN 特权助手已安装，之后开启/关闭 TUN 不再需要输密码");
+        Ok(true)
+    } else {
+        push_log(shared, "level=warning TUN 特权助手安装后校验未通过，回退每次输密码提权");
+        Ok(false)
+    }
+}
+// 验证 TUN 真接管：utun 网卡带 198.19.0.1（mihomo TUN 地址跟 fake-ip-range 走，V2 段 198.19.0.1/16，
+// 不是 V1/Clash Verge 的 198.18.0.1，写死 198.18 永远验不过）且默认路由 interface 是该 utun，轮询 5 秒
+// macOS 上 mihomo auto-route 不改 default 路由，而是加分流路由走 utun。
+// 具体拆法随 route-exclude-address 变：无排除是 0/1+128.0/1 两条；
+// 本应用排除 127.0.0.0/8，真机 2026-12-22 12:14 netstat 实测拆成
+// 1、2/7、4/6、8/5、16/4、32/3、64/2、128.0/1 等多条（网关 198.19.0.1），
+// 只认两条 /1 照样永远验不过、把已接管的 TUN 回滚掉。
+// 判定改按覆盖面算：走该 utun 的路由覆盖地址空间 >=90% 才算真接管；
+// 另用 route get 8.8.8.8（只查路由表不发包）界面是该 utun 直接算。
+// 纯函数解析三份文本，单测锁真机路由格式。
+fn tun_takeover_iface(ifconfig: &str, netstat: &str, route_default: &str) -> Option<String> {
+    let mut cur = String::new();
+    let mut iface = String::new();
+    for line in ifconfig.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            cur = line.split(':').next().unwrap_or("").to_string();
+        } else if cur.starts_with("utun") && line.contains("inet 198.19.0.1") {
+            iface = cur.clone();
+        }
+    }
+    if iface.is_empty() { return None; }
+    if route_default.lines().any(|l| l.trim() == format!("interface: {}", iface)) {
+        return Some(iface);
+    }
+    // 分流路由覆盖面：走该 utun 的每条路由按前缀长度算覆盖地址数，
+    // 合计 >= 整个 IPv4 空间的 90% 才算真接管（排除 127/8 时约 99.6%，
+    // 两条 /1 时 100%，只有一条 /1 时 50% 不算）。同 dest 去重防重复计数，
+    // 前缀 >16 的细路由（如 198.19/16 本网段）不计，防凑数。
+    let mut seen: Vec<&str> = Vec::new();
+    let mut covered: u64 = 0;
+    for line in netstat.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 { continue; }
+        let dest = cols[0];
+        // netstat 列尾可能带 Expire，Netif 不一定是最后一列：任一列等于 iface 即算
+        if !cols.iter().any(|c| *c == iface) { continue; }
+        if seen.contains(&dest) { continue; }
+        // dest 格式：0/1、128.0/1、2/7、1（无斜杠=整段 /8 的缩写）
+        let prefix: u32 = match dest.split_once('/') {
+            Some((_, p)) => match p.parse() { Ok(v) => v, Err(_) => continue },
+            None => {
+                // 无斜杠只认纯数字段缩写（如 1、192.168.5），default 等不计
+                if dest.chars().all(|c| c.is_ascii_digit() || c == '.') && dest.contains(|c: char| c.is_ascii_digit()) {
+                    (dest.split('.').count() as u32) * 8
+                } else { continue; }
+            }
+        };
+        if prefix == 0 || prefix > 16 { continue; }
+        seen.push(dest);
+        covered += 1u64 << (32 - prefix);
+    }
+    if covered * 10 >= (1u64 << 32) * 9 { Some(iface) } else { None }
+}
+fn verify_tun_takeover(shared: &SharedState) -> Result<String, String> {
+    let mut evidence = String::new();
+    for _ in 0..25 {
+        let (_, ifc) = run_cmd("/sbin/ifconfig", &[]);
+        let (_, netstat) = run_cmd("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
+        // 查公网 IP 走哪个界面（只查路由表不发包）：分流路由生效时是 utun，
+        // default 仍走 en1 是正常的，不能拿 default 判接管
+        let (_, route) = run_cmd("/sbin/route", &["-n", "get", "8.8.8.8"]);
+        if let Some(iface) = tun_takeover_iface(&ifc, &netstat, &route) {
+            return Ok(iface);
+        }
+        evidence = netstat.lines().filter(|l| l.contains("utun") || l.starts_with("default"))
+            .take(12).collect::<Vec<_>>().join(" | ");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    push_log(shared, &format!("level=error TUN 未验证到接管（无 198.19.0.1 的 utun，或走 utun 的分流路由覆盖不足 90%）；路由证据：{}", evidence));
+    Err("TUN 内核已启动但未接管数据包（虚拟网卡/分流路由未生效，详情看 core.log）".into())
+}
 fn start_core(shared: &SharedState) -> Result<String, String> {
+    // 启动互斥：TUN 通道等管理员密码期间 core_pid 还是 0，轮询会误判内核不在而并发再起一个，
+    // 两个提权内核抢端口、弹两次密码。启动中时后来者等它结束，不重复启动。
+    // 等待者不能直接报错：关 TUN 自动恢复系统代理时，之前的启动可能刚结束/失败，
+    // run.starting 变 false 但内核没在跑，此时等待者应接手自己启动，而不是报“启动中”。
+    for i in 0..240 {
+        {
+            let mut sh = shared.lock().unwrap();
+            if sh.run.claim_start() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        if core_running(shared) { return Ok("内核已在运行".into()); }
+        if i == 239 { return Err("内核正在启动中，请稍后再试".into()); }
+    }
+    let r = start_core_inner(shared);
+    // 代次在 finish/abort 里推进，旧进程迟到事件作废（RunState 单一事实源）
+    let elevated = { let sh = shared.lock().unwrap(); sh.run.elevated && sh.core_pid > 0 };
+    if r.is_ok() { shared.lock().unwrap().run.finish_start(elevated); }
+    else { shared.lock().unwrap().run.abort_start(); }
+    r
+}
+fn start_core_inner(shared: &SharedState) -> Result<String, String> {
     if core_running(shared) { return Ok("内核已在运行".into()); }
     {
         let mut sh = shared.lock().unwrap();
         let state_port = sh.state.get("port").and_then(|v| v.as_u64()).unwrap_or(MIXED_PORT as u64) as u16;
         sh.ip_check_port = (IP_CHECK_START..=IP_CHECK_END).find(|p| *p != state_port && *p != CONTROL_PORT && *p != DNS_PORT && port_free(*p)).unwrap_or(IP_CHECK_START);
     }
-    // 起内核前先查端口：被别的实例/残留内核占着时直接报冲突，不让测速把全节点误记 Timeout
+    // 起内核前先查端口：被占先回收自己的残留内核（关 TUN 后 root 内核异步退出、
+    // App 重启后 pid 记录丢失的孤儿内核都在此列），回收成功继续启动；
+    // 回收不掉才报冲突，不让测速把全节点误记 Timeout
     {
-        let mixed = state_port(shared) as u16;
-        let mut occupied: Vec<u16> = Vec::new();
-        for p in [mixed, CONTROL_PORT] {
-            if !port_free(p) && !occupied.contains(&p) { occupied.push(p); }
-        }
-        if !udp_port_free(DNS_PORT) && !occupied.contains(&DNS_PORT) { occupied.push(DNS_PORT); }
-        if !occupied.is_empty() {
-            let msg = port_conflict_error(&occupied);
+        let occupied = occupied_core_ports(shared);
+        if !occupied.is_empty() && !reclaim_stale_core(shared, &occupied) {
+            let msg = port_conflict_error(&occupied_core_ports(shared));
             push_log(shared, &format!("level=error {}", msg));
             return Err(msg);
         }
@@ -1216,20 +1572,36 @@ fn start_core(shared: &SharedState) -> Result<String, String> {
     let (tun, app) = { let sh = shared.lock().unwrap(); (sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false), sh.app.clone()) };
     let bin = core_bin(&app);
     if !bin.exists() { return Err(format!("找不到 mihomo 内核文件：{}", bin.display())); }
-    if tun && cfg!(target_os = "macos") {
+    // 对标 CV lifecycle.rs startup_decision：Service Ready => 恒 Service，
+    // 与 TUN 开关无关。助手已装就恒 root 常驻，TUN 开/关只热重载；
+    // 普通内核开 TUN 才换 root 的旧写法每次都 stop/start，残留冲突全由此来。
+    // 助手未装且 TUN 关：普通内核，不为装助手弹密码；TUN 开才 ensure 装一次。
+    let use_elevated = cfg!(target_os = "macos") && (tun || tun_helper_ready());
+    if use_elevated {
         let log = core_log_file();
         if let Some(d) = log.parent() { let _ = std::fs::create_dir_all(d); }
         let q = |x: &Path| format!("'{}'", x.to_string_lossy().replace('\'', "'\\''"));
-        let shell_cmd = format!("nohup {} -d {} >> {} 2>&1 & echo $!", q(&bin), q(&dir), q(&log));
-        let script = format!("do shell script {} with administrator privileges", serde_json::to_string(&shell_cmd).unwrap());
-        let (ok, out) = run_cmd("osascript", &["-e", &script]);
-        if !ok { return Err("TUN 管理员授权被取消或失败，未开启虚拟网卡".into()); }
-        let pid: u32 = out.trim().parse().unwrap_or(0);
+        // 不能用 nohup：osascript 的 do shell script 没有控制终端，macOS nohup 报
+        // "can't detach from console: No such process" 后直接退出，内核根本没跑（真机 23:03 实证）。
+        // 用 perl setsid 脱离会话再 exec，stdin 接 /dev/null，后台运行。
+        // 优先特权助手免密启动（首次会弹一次密码装助手）；助手不可用才回退每次输密码
+        // 只走特权助手免密启动；助手已装好后绝不回退 osascript 弹密码（用户要求一次都不要）
+        if tun && !ensure_tun_helper(shared)? {
+            return Err("TUN 特权助手不可用，未开启虚拟网卡（详情看 error.log）".into());
+        }
+        let (ok, out) = run_cmd("/usr/bin/sudo", &["-n", TUN_HELPER_PATH, "start",
+            &bin.to_string_lossy(), &dir.to_string_lossy(), &log.to_string_lossy()]);
+        let pid: u32 = if ok { out.trim().parse().unwrap_or(0) } else { 0 };
+        if pid == 0 {
+            push_log(shared, "level=error TUN 特权助手启动失败，未回退输密码");
+            return Err("TUN 特权助手启动失败，未开启虚拟网卡（详情看 error.log）".into());
+        }
+        let _ = q;
         {
             let mut sh = shared.lock().unwrap();
-            sh.core_pid = pid; sh.core_elevated = true; sh.core = None;
+            sh.core_pid = pid; sh.run.elevated = true; sh.core = None;
         }
-        push_log(shared, &format!("TUN 内核已以管理员权限启动 pid={}", pid));
+        push_log(shared, &format!("内核已以管理员权限常驻启动 pid={}（TUN 开/关只热重载，不杀内核）", pid));
     } else {
         let mut child = Command::new(&bin).arg("-d").arg(&dir)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -1247,7 +1619,7 @@ fn start_core(shared: &SharedState) -> Result<String, String> {
             }
         }
         let mut sh = shared.lock().unwrap();
-        sh.core = Some(child); sh.core_pid = pid; sh.core_elevated = false;
+        sh.core = Some(child); sh.core_pid = pid; sh.run.elevated = false;
     }
     for _ in 0..40 {
         if !core_running(shared) {
@@ -1261,7 +1633,19 @@ fn start_core(shared: &SharedState) -> Result<String, String> {
                 let mut sh = shared.lock().unwrap();
                 if sh.core_started_at == 0 { sh.core_started_at = now_ms(); }
             }
+            // 认领的残留 root 内核还跑着旧配置：热重载同步当前配置（新鲜启动重载同配置无害）
+            if use_elevated {
+                if let Err(e) = reload_config_tx(shared) {
+                    push_log(shared, &format!("level=warning 内核启动后配置同步热重载失败：{}", e));
+                }
+            }
             apply_selection(shared);
+            if tun && cfg!(target_os = "macos") {
+                match verify_tun_takeover(shared) {
+                    Ok(iface) => push_log(shared, &format!("TUN 已接管数据包：虚拟网卡 {} 已创建，分流路由走 {}", iface, iface)),
+                    Err(e) => { stop_core(shared); return Err(e); }
+                }
+            }
             return Ok("内核已启动".into());
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -1272,16 +1656,13 @@ fn start_core(shared: &SharedState) -> Result<String, String> {
 }
 fn ensure_core(shared: &SharedState) -> Result<String, String> {
     if core_running(shared) { return Ok("内核已在运行".into()); }
-    let has = { let sh = shared.lock().unwrap(); !subs(&sh.state).is_empty() };
-    if !has {
-        push_log(shared, "level=error 内核未启动：还没有导入订阅链接");
-        return Err("还没有导入订阅链接".into());
-    }
     match start_core(shared) {
         Ok(m) => Ok(m),
         Err(e) => {
             // 自愈重试一次：瞬时失败再试；端口冲突/授权取消/内核文件缺失重试也没用，不重试
-            if e.contains("端口冲突") || e.contains("授权被取消") || e.contains("找不到 mihomo") { return Err(e); }
+            if e.contains("授权被取消") || e.contains("找不到 mihomo") { return Err(e); }
+            // 端口冲突也重试：残留内核异步退出，2 秒后再起多半已释放（回收已在 start 内做）
+            if e.contains("端口冲突") { std::thread::sleep(Duration::from_millis(2000)); return start_core(shared); }
             push_log(shared, &format!("level=warning 内核启动失败，1 秒后自动重试一次：{}", e));
             std::thread::sleep(Duration::from_millis(1000));
             start_core(shared)
@@ -1289,15 +1670,23 @@ fn ensure_core(shared: &SharedState) -> Result<String, String> {
     }
 }
 fn stop_core(shared: &SharedState) -> String {
-    let (elevated, pid) = { let sh = shared.lock().unwrap(); (sh.core_elevated, sh.core_pid) };
-    if elevated && pid > 0 {
-        let script = format!("do shell script \"kill {}\" with administrator privileges", pid);
-        let (ok, _) = run_cmd("osascript", &["-e", &script]);
-        let mut sh = shared.lock().unwrap();
-        sh.core = None; sh.core_pid = 0; sh.core_started_at = 0; sh.core_elevated = false;
-        return if ok { "TUN 内核已停止".into() } else { "TUN 内核停止授权被取消，它可能还在运行".into() };
+    let (elevated, pid) = { let mut sh = shared.lock().unwrap(); sh.run.begin_stop(); (sh.run.elevated, sh.core_pid) };
+    if elevated {
+        // 特权助手免密停止（pid 记录丢失的孤儿 root 内核也靠助手 pidfile 停）；绝不回退弹密码
+        let _ = pid;
+        let (ok, _) = run_cmd("/usr/bin/sudo", &["-n", TUN_HELPER_PATH, "stop"]);
+        {
+            let mut sh = shared.lock().unwrap();
+            sh.core = None; sh.core_pid = 0; sh.core_started_at = 0; sh.run.elevated = false;
+        }
+        // 等 root 内核真正退出、端口释放再返回，否则紧接着恢复系统代理起新内核必撞端口冲突
+        if ok && !wait_ports_free(shared, 5) {
+            push_log(shared, "level=warning TUN 内核停止后端口 5 秒内未释放，下次启动会先回收残留");
+        }
+        shared.lock().unwrap().run.finish_stop();
+        return if ok { "TUN 内核已停止".into() } else { "TUN 特权助手停止失败，它可能还在运行（详情看 error.log）".into() };
     }
-    let child = { let mut sh = shared.lock().unwrap(); sh.core_stopping = true; sh.core.take() };
+    let child = { let mut sh = shared.lock().unwrap(); sh.run.stopping = true; sh.core.take() };
     match child {
         Some(mut child) => {
             let _ = child.kill();
@@ -1309,34 +1698,33 @@ fn stop_core(shared: &SharedState) -> String {
                 } }
             }
             let mut sh = shared.lock().unwrap();
-            sh.core_pid = 0; sh.core_started_at = 0; sh.core_elevated = false; sh.core_stopping = false;
+            sh.core_pid = 0; sh.core_started_at = 0; sh.run.finish_stop();
             "内核已停止".into()
         }
-        None => { shared.lock().unwrap().core_stopping = false; String::new() }
+        None => { shared.lock().unwrap().run.finish_stop(); String::new() }
     }
 }
 fn reload_core(shared: &SharedState) -> Result<(), String> {
+    // 内核常驻（抄 Clash Verge）：配置变化只热重载，不杀内核。
+    // 唯一例外：TUN 已开但当前是普通内核，必须换 root 内核一次（助手免密）。
     if !core_running(shared) {
-        let (has, active) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.desired_running || sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
-        if has && active {
-            if let Err(e) = ensure_core(shared) { push_log(shared, &format!("level=error 内核启动失败：{}", e)); }
+        let (has, quitting) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.quitting) };
+        if shared.lock().unwrap().run.should_resident(has, quitting) {
+            ensure_core(shared)?;
         }
         return Ok(());
     }
-    let (was_proxy, snap) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.prev_snapshot.clone()) };
-    stop_core(shared);
-    { shared.lock().unwrap().prev_snapshot = snap; }
-    ensure_core(shared)?;
-    if was_proxy {
-        { shared.lock().unwrap().desired_running = true; }
-        set_system_proxy(shared, true)?;
-        { shared.lock().unwrap().we_set_proxy = true; }
-        set_terminal_env(shared, true);
+    let (tun_on, elevated) = { let sh = shared.lock().unwrap(); (sh.run.tun, sh.run.elevated) };
+    if tun_on && !elevated && cfg!(target_os = "macos") {
+        // 系统代理与 TUN/内核独立：换 root 内核同端口，OS 指向不用动、不重写
+        stop_core(shared);
+        ensure_core(shared)?;
+        return Ok(());
     }
-    Ok(())
+    reload_config_tx(shared)
 }
 fn stop_system_proxy_only(shared: &SharedState) -> String {
-    { shared.lock().unwrap().desired_running = false; }
+    { shared.lock().unwrap().run.desired_proxy = false; }
     let mut msgs: Vec<String> = Vec::new();
     let (_, conflicts) = detect_conflict(shared);
     let states = system_proxy_states(shared);
@@ -1352,8 +1740,9 @@ fn stop_system_proxy_only(shared: &SharedState) -> String {
         msgs.push("系统代理未指向本软件，未做还原".into());
     }
     msgs.push(set_terminal_env(shared, false));
-    let tun_on = shared.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
-    if !tun_on && core_running(shared) { msgs.push(stop_core(shared)); } // 关代理且 TUN 关=停内核释放占用
+    // 内核常驻：关系统代理不杀内核（抄 Clash Verge），只撤系统代理指向；
+    // 内核留着热重载/测速/节点页都即时可用，退出软件或删光订阅才停。
+    if core_running(shared) { msgs.push("内核常驻未停".into()); }
     msgs.into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join("；")
 }
 fn require_subscription(shared: &SharedState, action: &str) -> Result<(), String> {
@@ -1362,6 +1751,51 @@ fn require_subscription(shared: &SharedState, action: &str) -> Result<(), String
     let msg = format!("没有订阅，不能{}：先到「订阅」页导入 Clash YAML 订阅链接（V2 数据目录 {} 独立于 V1）", action, data_dir().display());
     push_log(shared, &format!("level=error {}", msg));
     Err(msg)
+}
+fn current_node_name() -> Option<String> {
+    let p = core_api("GET", "/proxies", None).ok()?;
+    let mut cur = p.get("proxies")?.get("PROXY")?.get("now")?.as_str()?.to_string();
+    for _ in 0..5 {
+        match p.get("proxies")?.get(&cur).and_then(|g| g.get("now")).and_then(|v| v.as_str()) {
+            Some(n) if n != cur => cur = n.to_string(),
+            _ => break,
+        }
+    }
+    Some(cur)
+}
+fn verify_current_node_or_switch(shared: &SharedState) -> Result<(), String> {
+    // 真流量验证，不只看 gstatic 测速：真机 2026-12-22 当前节点美国硅谷
+    // https 测速 167ms「真通」，但真实 dial（ip-api/ipinfo/apple/chatgpt）
+    // 全 context deadline exceeded，接管后全机没网、查 IP 全 502。
+    // 用 ip-check 专用入口真查一次出口 IP（强制走 PROXY），查到才算通；
+    // 不通就换测速活的节点并真查复核，最多试 3 个候选。
+    let ip_port = shared.lock().unwrap().ip_check_port;
+    let mut tried: Vec<String> = Vec::new();
+    for attempt in 0..4 {
+        let cur = current_node_name().unwrap_or_default();
+        if !cur.is_empty() && !tried.contains(&cur) {
+            tried.push(cur.clone());
+            match query_proxy_ip_once(ip_port) {
+                Ok(info) => {
+                    push_log(shared, &format!("接管前验证：当前节点 {} 真流量查到出口 IP {}，真通",
+                        cur, info.get("ip").and_then(|v| v.as_str()).unwrap_or("")));
+                    return Ok(());
+                }
+                Err(e) => push_log(shared, &format!("level=warning 接管前验证：当前节点 {} 真流量不通（{}），换活节点再验", cur, e)),
+            }
+        }
+        if attempt == 3 { break; }
+        // 换一个没试过的测速活节点（pick 内部已落盘选择）
+        let exclude = tried.last().cloned().unwrap_or_default();
+        match pick_fastest_alive_excluding(shared, &exclude) {
+            Some((name, delay)) if !tried.contains(&name) => {
+                push_log(shared, &format!("接管前已换到候选节点 {}（测速 {}ms），真流量复核", name, delay));
+            }
+            Some((name, _)) => { push_log(shared, &format!("level=warning 候选节点 {} 已试过且不通", name)); break; }
+            None => break,
+        }
+    }
+    Err("当前节点真流量不通且无可用节点，未接管系统代理，原代理设置保留".into())
 }
 fn start_all(shared: &SharedState, force: bool) -> Result<String, String> {
     require_subscription(shared, "打开系统代理")?;
@@ -1381,9 +1815,12 @@ fn start_all(shared: &SharedState, force: bool) -> Result<String, String> {
         }
         shared.lock().unwrap().prev_snapshot = Some(states);
     }
-    { shared.lock().unwrap().desired_running = true; }
+    { shared.lock().unwrap().run.desired_proxy = true; }
     let result = (|| -> Result<String, String> {
         let a = ensure_core(shared)?;
+        // 接管前先验当前节点真通（https 测速）：不通就换活节点；无活节点直接失败，
+        // 系统代理还没写，Clash Verge 原设置原样保留，绝不接管后全机没网（2026-12-22）。
+        verify_current_node_or_switch(shared)?;
         let b = set_system_proxy(shared, true)?;
         { shared.lock().unwrap().we_set_proxy = true; }
         let c = set_terminal_env(shared, true);
@@ -1391,9 +1828,9 @@ fn start_all(shared: &SharedState, force: bool) -> Result<String, String> {
     })();
     if let Err(e) = &result {
         // 回滚：内核先起、系统代理后写，内核失败时系统代理没动；写系统代理中途失败则还原
-        // 已写入部分（有快照还原快照，否则只关指向本软件的），清终端注入、停闲置内核，
+        // 已写入部分（有快照还原快照，否则只关指向本软件的），清终端注入，内核常驻不杀，
         // 绝不留「系统代理指向没在跑的内核」导致全机断网。
-        { shared.lock().unwrap().desired_running = false; }
+        { shared.lock().unwrap().run.desired_proxy = false; }
         let states = system_proxy_states(shared);
         let port = state_port(shared);
         let ours = states.as_array().map(|a| a.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| is_ours(x, port)).unwrap_or(false)))).unwrap_or(false);
@@ -1404,8 +1841,7 @@ fn start_all(shared: &SharedState, force: bool) -> Result<String, String> {
             push_log(shared, "打开失败已回滚系统代理设置");
         }
         set_terminal_env(shared, false);
-        let tun_on = shared.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
-        if !tun_on && core_running(shared) { stop_core(shared); }
+        // 内核常驻不杀：系统代理已回滚，流量不进内核，留着下次直接用
         push_log(shared, &format!("level=error 打开系统代理失败：{}", e));
     }
     result
@@ -1454,28 +1890,59 @@ fn monitor_tun_learn(shared: &SharedState, conns: &[Value], flush: bool) -> usiz
     if changed { push_log(shared, &format!("TUN 学习到 {} 条新 App 域名，已记入持久规则（关 TUN 后保留）", learned)); }
     learned
 }
+// root 常驻内核 stdout 由特权助手直写 core.log，push_log 看不到 mihomo 的
+// dial 超时行，maybe_switch_on_timeout 以前对 root 内核是死代码（真机
+// 2026-12-22 12:02-12:06 几十条 dial PROXY 超时一次没换节点）。
+// 轮询尾随文件新增行，只认 mihomo 格式（time="..."）喂给切换判定，不重复写日志。
+fn tail_core_log_for_dial_timeout(shared: &SharedState) {
+    use std::io::Seek;
+    let f = core_log_file();
+    let len = match std::fs::metadata(&f) { Ok(m) => m.len(), Err(_) => return };
+    let offset = {
+        let mut sh = shared.lock().unwrap();
+        if sh.core_log_offset == u64::MAX { sh.core_log_offset = len; return; } // 首次只记位置，不拿旧日志触发
+        if len < sh.core_log_offset { sh.core_log_offset = 0; } // 日志轮转/清空后从头
+        sh.core_log_offset
+    };
+    if len <= offset { return; }
+    let mut fh = match std::fs::File::open(&f) { Ok(x) => x, Err(_) => return };
+    if fh.seek(std::io::SeekFrom::Start(offset)).is_err() { return; }
+    let mut buf = Vec::new();
+    if fh.read_to_end(&mut buf).is_err() { return; }
+    // 只处理到最后一个完整行，半行留到下轮
+    let complete = buf.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+    if complete == 0 { return; }
+    { shared.lock().unwrap().core_log_offset = offset + complete as u64; }
+    let text = String::from_utf8_lossy(&buf[..complete]).to_string();
+    for line in text.lines() {
+        if line.starts_with("time=\"") {
+            let level = if line.contains("level=error") { "error" } else { "warning" };
+            maybe_switch_on_timeout(shared, line, level);
+        }
+    }
+}
 fn polling_loop(shared: SharedState) {
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let quitting = shared.lock().unwrap().quitting;
         if quitting { break; }
+        tail_core_log_for_dial_timeout(&shared);
         // TUN 学习防抖到期重载
         let learn_due = {
             let mut sh = shared.lock().unwrap();
             if sh.tun_learn_deadline > 0 && now_ms() >= sh.tun_learn_deadline { sh.tun_learn_deadline = 0; true } else { false }
         };
         if learn_due && core_running(&shared) {
-            if write_config(&shared).is_ok() {
-                let _ = core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})));
+            if reload_config_tx(&shared).is_ok() {
                 push_log(&shared, "TUN 学到的规则已生效并持久保存（关 TUN 后只开系统代理也走代理）");
             }
         }
         if !core_running(&shared) {
             // 内核常驻：意外退出自动拉起（有订阅、非退出中）
-            let (has_sub, desired, tun_on) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.desired_running, sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
-            // 闲置停内核：代理/TUN 都关时绝不拉起（否则关代理/让出停的内核 1 秒复活占内存端口）
-            if has_sub && (desired || tun_on) {
-                push_log(&shared, "系统代理/TUN 开着但内核不在，自动拉起内核");
+            let (has_sub, quitting) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.quitting) };
+            // 内核常驻裁决只看 RunState：有订阅非退出就拉起，不因关代理/TUN 停
+            if shared.lock().unwrap().run.should_resident(has_sub, quitting) {
+                push_log(&shared, "内核不在（常驻模式），自动拉起内核");
                 match ensure_core(&shared) {
                     Ok(_) => push_log(&shared, "内核已自动重启"),
                     Err(e) => {
@@ -1529,7 +1996,7 @@ fn polling_loop(shared: SharedState) {
 fn watchdog_loop(shared: SharedState) {
     loop {
         std::thread::sleep(Duration::from_secs(5));
-        let (quitting, desired) = { let sh = shared.lock().unwrap(); (sh.quitting, sh.desired_running) };
+        let (quitting, desired) = { let sh = shared.lock().unwrap(); (sh.quitting, sh.run.desired_proxy) };
         if quitting { break; }
         // 流量整点/午夜结算（内核没跑也结算、开机补算）
         { let mut sh = shared.lock().unwrap(); load_traffic(&mut sh); finalize_traffic(&mut sh); save_traffic(&mut sh, false); }
@@ -1539,18 +2006,21 @@ fn watchdog_loop(shared: SharedState) {
         let ours = states.as_array().map(|a| a.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| is_ours(x, port)).unwrap_or(false)))).unwrap_or(false);
         if !ours {
             // 系统代理只有一个：若现在指向别的软件（V1 的 44617 / Clash Verge 7897 等），
-            // 说明对方接管了，V2 不抢、不和对方看门狗打架；只有被关掉/清空才自动恢复自己的。
+            // 说明对方接管了，V2 不抢；被外部关掉也同步为关（CV guard 默认关），绝不自动恢复打架。
             let (_, conflicts) = detect_conflict(&shared);
             if !conflicts.is_empty() {
                 // 另一版/别的软件接管：让出、停自己内核，绝不抢回
-                { let mut sh = shared.lock().unwrap(); sh.desired_running = false; sh.we_set_proxy = false; }
+                { let mut sh = shared.lock().unwrap(); sh.run.desired_proxy = false; sh.we_set_proxy = false; }
                 set_terminal_env(&shared, false);
-                push_log(&shared, "系统代理已被其他软件接管，V2 让出并停止内核释放占用");
-                let tun_on = shared.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
-                if !tun_on { stop_core(&shared); }
+                push_log(&shared, "系统代理已被其他软件接管，V2 让出系统代理（内核常驻不杀，端口独立不冲突）");
             } else if conflicts.is_empty() {
-                push_log(&shared, &format!("系统代理被关闭，自动恢复为 127.0.0.1:{}", port));
-                if set_system_proxy(&shared, true).is_ok() { shared.lock().unwrap().we_set_proxy = true; }
+                // 对标 CV：enable_proxy_guard 默认关。系统代理被外部关掉
+                // （用户在系统设置关、或 Clash Verge 关它自己的）就同步意愿为关、
+                // 不抢回。旧写法 5 秒自动恢复，真机 2026-12-22 12:04:41 把
+                // 已关闭的系统代理又写回 45617，和用户/CV 打架、全机没网。
+                { let mut sh = shared.lock().unwrap(); sh.run.desired_proxy = false; sh.we_set_proxy = false; }
+                set_terminal_env(&shared, false);
+                push_log(&shared, "系统代理已被外部关闭，V2 同步为关闭、不抢回（内核常驻不杀）");
             }
         }
     }
@@ -1872,10 +2342,16 @@ fn query_proxy_ip_once(port: u16) -> Result<Value, String> {
 }
 fn proxy_info(shared: &SharedState) -> Result<Value, String> {
     if !core_running(shared) {
-        let e = "内核未运行（系统代理/TUN 未开），不为查 IP 启动内核占用另一版";
-        push_log(shared, &format!("level=error 查代理IP失败：{}", e));
-        let bw = shared.lock().unwrap().last_proxy_speed.clone();
-        return Ok(json!({"ok": false, "err": e, "bandwidth": bw}));
+        // 启动竞态（真机 2026-12-22 12:02）：界面打开立刻查 IP，setup 的 ensure_core
+        // 还在拉内核（root 常驻启动约 5 秒），旧写法直接报「内核未运行」吓用户。
+        // 内核本就常驻：查 IP 先 ensure_core 等它起来（启动互斥保证不并发起第二个），
+        // 拉起失败才把真实原因报出来，不再报竞态假失败。
+        if let Err(e) = ensure_core(shared) {
+            let e = format!("内核未运行且自动拉起失败：{}（详情看 error.log）", e);
+            push_log(shared, &format!("level=error 查代理IP失败：{}", e));
+            let bw = shared.lock().unwrap().last_proxy_speed.clone();
+            return Ok(json!({"ok": false, "err": e, "bandwidth": bw}));
+        }
     }
     let port = shared.lock().unwrap().ip_check_port;
     let mut info: Option<Value> = None;
@@ -1888,8 +2364,7 @@ fn proxy_info(shared: &SharedState) -> Result<Value, String> {
                     Ok(v) => Ok(v),
                     Err(e) if e == "ECONNREFUSED" => {
                         // 专用入口没监听：重写配置热更新一次再查
-                        let _ = write_config(shared);
-                        let _ = core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})));
+                        let _ = reload_config_tx(shared);
                         std::thread::sleep(Duration::from_millis(600));
                         query_proxy_ip_once(port)
                     }
@@ -1915,11 +2390,14 @@ fn proxy_info(shared: &SharedState) -> Result<Value, String> {
         (Some(i), Some(c)) if i.get("ip").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) => (i, c),
         _ => {
             let msg = if last_err.is_empty() { "查代理IP失败，请重试".to_string() } else { last_err };
-            push_log(shared, &format!("level=error 查代理IP失败：{}", msg));
+            push_log(shared, &format!("level=error 查代理IP失败：{}（已触发自动换节点，30 秒冷却）", msg));
+            // 查 IP 三站全失败 = 当前节点真流量不通，主动换节点，
+            // 不等 root 内核日志尾随、更不能一直 502 到用户手动换
+            trigger_node_switch(shared);
             return Err(msg);
         }
     };
-    let delay = core_api("GET", &format!("/group/{}/delay?url={}&timeout=5000", url_encode(&chain.2), url_encode("http://www.gstatic.com/generate_204")), None)
+    let delay = core_api("GET", &format!("/group/{}/delay?url={}&timeout=5000", url_encode(&chain.2), url_encode("https://www.gstatic.com/generate_204")), None)
         .ok().and_then(|d| d.get(&chain.0).and_then(|v| v.as_u64())).unwrap_or(0);
     push_log(shared, &format!("代理IP 经 {} -> {} {}（{}站一致）", chain.1,
         info.get("ip").and_then(|v| v.as_str()).unwrap_or(""),
@@ -2127,8 +2605,11 @@ fn network_info(shared: &SharedState, force: bool) -> Value {
 }
 
 // ---- 桥接分发：通道名/参数/返回与 Electron 版 IPC 一致 ----
-fn arg_str(arg: &Value) -> String { arg.as_str().unwrap_or("").to_string() }
+fn arg_str(arg: &Value) -> String { crate::ipc::string_arg(arg) } // 类型化参数解析集中在 ipc.rs
 fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, String> {
+    if !crate::ipc::known_channel(channel) {
+        return Err(format!("未知接口：{}（INVALID_ARG）", channel));
+    }
     match channel {
         "client-error" => {
             // 界面错误（invoke 失败/未捕获异常）回传后端，落 error.log + 日志页；截断防刷屏
@@ -2152,6 +2633,7 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
             out.insert("running".into(), json!(system_on));
             out.insert("systemProxyOn".into(), json!(system_on));
             out.insert("coreRunning".into(), json!(running));
+            out.insert("runState".into(), sh.run.snapshot(sh.core_pid));
             out.insert("coreStartedAt".into(), json!(sh.core_started_at));
             out.insert("speed".into(), sh.speed.clone());
             let snap = traffic_snapshot(&mut sh);
@@ -2268,25 +2750,28 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
                     if o.get("currentSubId").and_then(|v| v.as_str()) == Some(id.as_str()) {
                         o.insert("currentSubId".into(), list.first().and_then(|x| x.get("id")).cloned().unwrap_or(Value::Null));
                     }
-                    if remaining == 0 { o.insert("tun".into(), json!(false)); }
                 }
                 save_state(&sh.state);
                 (name, remaining)
             };
-            if remaining > 0 { reload_core(shared)?; }
-            else if core_running(shared) { stop_system_proxy_only(shared); stop_core(shared); }
+            // 内核打开软件就常驻、退出才停：删光订阅只热重载空配置，不杀内核、不动两开关
+            reload_core(shared)?;
             Ok(json!(format!("订阅「{}」已删除，还剩 {} 条", name, remaining)))
         }
-        "toggle" => Ok(json!(if arg.as_bool().unwrap_or(false) { start_all(shared, false)? } else { stop_system_proxy_only(shared) })),
+        "toggle" => Ok(json!(if crate::ipc::bool_arg(arg).unwrap_or(false) { start_all(shared, false)? } else { stop_system_proxy_only(shared) })),
         "toggle-force" => Ok(json!(start_all(shared, true)?)),
         "tun" => {
-            let on = arg.as_bool().unwrap_or(false);
-            if on { require_subscription(shared, "开启 TUN")?; }
+            let on = crate::ipc::bool_arg(arg).unwrap_or(false);
+            push_log(shared, &format!("TUN 开关请求：{}", if on { "开启" } else { "关闭" }));
+            if on {
+                let has_sub = { let sh = shared.lock().unwrap(); !subs(&sh.state).is_empty() };
+                if !shared.lock().unwrap().run.tun_available(has_sub) { require_subscription(shared, "开启 TUN")?; }
+            }
             let cur = shared.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
             if on == cur && core_running(shared) {
                 return Ok(json!(if cur { "TUN 模式已开启" } else { "TUN 模式已关闭" }));
             }
-            let (was_proxy, snap, prev_tun) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.prev_snapshot.clone(), cur) };
+            let (was_proxy, snap, prev_tun) = { let sh = shared.lock().unwrap(); (sh.run.desired_proxy, sh.prev_snapshot.clone(), cur) };
             // 关 TUN 前先把最后一波连接学完（轮询 1 秒一次，不等下一轮就关会漏掉刚访问的域名）
             if !on && prev_tun && core_running(shared) {
                 match core_api("GET", "/connections", None) {
@@ -2295,38 +2780,64 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
                     Err(e) => push_log(shared, &format!("level=warning 关 TUN 前最后学习失败（已学到的规则不受影响）：{}", e)),
                 }
             }
-            stop_core(shared);
+            // 对标 Clash Verge（feat/proxy.rs toggle_tun_mode + effects.rs Tun=>ClashConfig）：
+            // 内核由特权服务常驻 root 运行，TUN 开关只是改配置热重载（PUT /configs），
+            // macOS 不重启内核。只有普通内核要开 TUN 时才需换成 root 内核一次；
+            // 关 TUN 绝不杀内核，否则系统代理指着死端口、数据包全丢、再起撞端口冲突。
+            let elevated_running = { let sh = shared.lock().unwrap(); sh.run.tun_hot_reload_only(sh.core_pid) };
+            let need_elevated_restart = on && core_running(shared) && !elevated_running;
+            if need_elevated_restart { stop_core(shared); }
             { let mut sh = shared.lock().unwrap();
-              if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(on)); }
+              if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(on)); } sh.run.tun = on;
               save_state(&sh.state); sh.prev_snapshot = snap; }
-            // TUN 只是临时接管：关掉后自动恢复系统代理模式（开 TUN 前系统代理没开也恢复打开），
-            // 学到的 PROCESS-NAME/域名强制代理规则随重启内核写入配置生效，应用之后走系统代理命中。
-            let has_sub = { let sh = shared.lock().unwrap(); !subs(&sh.state).is_empty() };
-            let restore_proxy = !on && has_sub;
-            if on || was_proxy || restore_proxy {
-                if let Err(e) = ensure_core(shared) {
-                    if on {
-                        { let mut sh = shared.lock().unwrap();
-                          if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(prev_tun)); }
-                          save_state(&sh.state); }
-                        if prev_tun || was_proxy { let _ = ensure_core(shared); }
-                        return Err(e);
+            if elevated_running && core_running(shared) {
+                // root 内核常驻：写新配置（tun.enable 已改）+ 热重载，内核/端口/系统代理都不动
+                let hot = reload_config_tx(shared);
+                match hot {
+                    Ok(()) => {
+                        if on {
+                            match verify_tun_takeover(shared) {
+                                Ok(iface) => push_log(shared, &format!("TUN 已接管数据包：虚拟网卡 {} 已创建，分流路由走 {}（热重载，内核未重启）", iface, iface)),
+                                Err(e) => {
+                                    // 回滚配置到关，不杀内核，网络保持系统代理可用
+                                    { let mut sh = shared.lock().unwrap(); if let Some(o)=sh.state.as_object_mut(){o.insert("tun".into(), json!(prev_tun));} sh.run.tun = prev_tun; save_state(&sh.state); }
+                                    let _ = reload_config_tx(shared);
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            push_log(shared, "TUN 已关闭（热重载，内核常驻未杀，系统代理继续可用）");
+                        }
+                        // TUN 与系统代理独立（CV effects: Tun=>ClashConfig, SystemProxy 独立）：
+                        // 开/关 TUN 绝不读写系统代理，系统代理开关是什么样还是什么样
+                        let _ = was_proxy;
+                        let learned = shared.lock().unwrap().state.get("forcedProxyApps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                        return Ok(json!(if on { "TUN 已开启（临时接管，期间学到的 App 规则会持久保存）".to_string() }
+                            else { format!("TUN 已关闭，学到的 {} 条 App 规则已保留并生效，系统代理未动", learned) }));
                     }
-                    { shared.lock().unwrap().desired_running = false; }
-                    push_log(shared, &format!("level=error TUN 已关闭，但自动恢复系统代理失败：{}", e));
-                    return Err(format!("TUN 已关闭，但自动恢复系统代理失败：{}", e));
+                    Err(e) => {
+                        { let mut sh = shared.lock().unwrap(); if let Some(o)=sh.state.as_object_mut(){o.insert("tun".into(), json!(prev_tun));} sh.run.tun = prev_tun; save_state(&sh.state); }
+                        push_log(shared, &format!("level=error TUN 热重载失败，内核未动：{}", e));
+                        return Err(format!("TUN 热重载失败，内核未动、网络不受影响：{}", e));
+                    }
                 }
             }
-            if was_proxy || restore_proxy {
-                { shared.lock().unwrap().desired_running = true; }
-                set_system_proxy(shared, true)?;
-                { shared.lock().unwrap().we_set_proxy = true; }
-                set_terminal_env(shared, true);
+            // TUN 与系统代理/内核三者独立（对标 CV feat/proxy.rs+effects.rs）：
+            // TUN 只改 tun.enable 配置；内核常驻保证在跑（打开软件已起）；
+            // 系统代理开关绝不因 TUN 开/关被打开或关闭。
+            // 内核已在跑只热重载新 tun.enable；没在跑才拉起（常驻自愈），都不动系统代理
+            let applied = if core_running(shared) { reload_config_tx(shared) } else { ensure_core(shared).map(|_| ()) };
+            if let Err(e) = applied {
+                { let mut sh = shared.lock().unwrap();
+                  if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(prev_tun)); } sh.run.tun = prev_tun;
+                  save_state(&sh.state); }
+                push_log(shared, &format!("level=error TUN {}失败，状态已回滚、系统代理未动：{}", if on { "开启" } else { "关闭" }, e));
+                return Err(e);
             }
             let learned = shared.lock().unwrap().state.get("forcedProxyApps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-            if restore_proxy { push_log(shared, &format!("TUN 已关闭，已自动恢复系统代理，学到的 {} 条 App 规则已写入配置生效", learned)); }
+            if !on { push_log(shared, &format!("TUN 已关闭，学到的 {} 条 App 规则已写入配置生效，系统代理未动、内核常驻未杀", learned)); }
             Ok(json!(if on { "TUN 已开启（临时接管，期间学到的 App 规则会持久保存）".to_string() }
-                else { format!("TUN 已关闭，学到的 {} 条 App 规则已保留并生效，已自动恢复系统代理", learned) }))
+                else { format!("TUN 已关闭，学到的 {} 条 App 规则已保留并生效，系统代理未动", learned) }))
         }
         "mode" => {
             let mode = arg_str(arg);
@@ -2393,8 +2904,6 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
             if let Err(e) = core_api("GET", "/version", None) {
                 let msg = format!("测速失败，内核接口无响应（{}）；未记 Timeout，节点不会隐藏", e);
                 push_log(shared, &format!("level=error {}", msg));
-                let (desired, tun_on) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
-                if !desired && !tun_on { stop_core(shared); }
                 return Err(msg);
             }
             let group = arg_str(arg);
@@ -2403,8 +2912,6 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
                 Err(e) => {
                     let msg = format!("测速失败，读不到内核节点表（{}）；未记 Timeout，节点不会隐藏", e);
                     push_log(shared, &format!("level=error {}", msg));
-                    let (desired, tun_on) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
-                    if !desired && !tun_on { stop_core(shared); }
                     return Err(msg);
                 }
             };
@@ -2419,8 +2926,7 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
             } else if proxies.contains_key(&group) { vec![group] } else { Vec::new() };
             let total = names.len();
             let (out, infra) = delay_all(names);
-            let (desired, tun_on) = { let sh = shared.lock().unwrap(); (sh.desired_running, sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
-            if !desired && !tun_on { stop_core(shared); } // 手动测速临时起内核，测完释放
+            // 内核常驻：测速完不杀内核
             if !infra.is_empty() {
                 // 基础设施失败的节点不在结果表里：不写 delay、不进历史判定、不隐藏；真实原因写 error.log
                 push_log(shared, &format!("level=error 测速有 {} 个节点因内核/接口问题没测成（未记 Timeout、不会隐藏），首个原因：{}",
@@ -2560,8 +3066,7 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
             }
             let running = core_running(shared);
             if running {
-                write_config(shared)?;
-                core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})))?;
+                reload_config_tx(shared)?;
             }
             push_log(shared, &format!("手动加规则：{}", norm));
             Ok(json!(format!("已加规则 {}{}", norm, if running { "，已生效" } else { "，内核启动后生效" })))
@@ -2584,8 +3089,7 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
                 save_state(&sh.state);
             }
             if core_running(shared) {
-                write_config(shared)?;
-                core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})))?;
+                reload_config_tx(shared)?;
             }
             push_log(shared, &format!("删除规则：{}", rule));
             Ok(json!(format!("已删规则 {}", rule)))
@@ -2596,8 +3100,7 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
                 if let Some(o) = sh.state.as_object_mut() { o.insert("disabledRules".into(), json!([])); }
                 save_state(&sh.state); n };
             if core_running(shared) {
-                write_config(shared)?;
-                core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})))?;
+                reload_config_tx(shared)?;
             }
             Ok(json!(format!("已恢复 {} 条被删的规则", n)))
         }
@@ -2867,7 +3370,7 @@ fn settings(shared: &SharedState, s: &Value) -> Result<Value, String> {
     }
     if port_changed && core_running(shared) {
         reload_core(shared)?;
-        if shared.lock().unwrap().desired_running {
+        if shared.lock().unwrap().run.desired_proxy {
             set_system_proxy(shared, true)?;
             { shared.lock().unwrap().we_set_proxy = true; }
             set_terminal_env(shared, true);
@@ -2875,8 +3378,7 @@ fn settings(shared: &SharedState, s: &Value) -> Result<Value, String> {
         return Ok(json!(format!("设置已保存，端口已切换到 {} 并生效", state_port(shared))));
     }
     if need_reload_config && core_running(shared) {
-        let _ = write_config(shared);
-        let _ = core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})));
+        let _ = reload_config_tx(shared);
     }
     Ok(json!("设置已保存"))
 }
@@ -2901,6 +3403,7 @@ fn save_kernel_config(shared: &SharedState, text: &str) -> Result<Value, String>
             if let Some(a) = over.get("allow-lan").and_then(|v| v.as_bool()) { o.insert("allowLan".into(), json!(a)); }
             if let Some(v) = over.get("ipv6").and_then(|v| v.as_bool()) { o.insert("ipv6".into(), json!(v)); }
         }
+        if let Some(t) = over.get("tun").and_then(|t| t.get("enable")).and_then(|v| v.as_bool()) { sh.run.tun = t; }
         save_state(&sh.state);
         (prev_port, prev_tun)
     };
@@ -2909,18 +3412,17 @@ fn save_kernel_config(shared: &SharedState, text: &str) -> Result<Value, String>
          sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
     if core_running(shared) && (new_port != prev_port || new_tun != prev_tun) {
         reload_core(shared)?;
-        if shared.lock().unwrap().desired_running {
+        if shared.lock().unwrap().run.desired_proxy {
             set_system_proxy(shared, true)?;
             { shared.lock().unwrap().we_set_proxy = true; }
             set_terminal_env(shared, true);
         }
         push_log(shared, "内核配置文件已保存，端口/TUN 变化已重启内核生效");
     } else if core_running(shared) {
-        write_config(shared)?;
-        core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()})))?;
+        reload_config_tx(shared)?;
         push_log(shared, "内核配置文件已保存并热更新");
     } else {
-        let (has, active) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.desired_running || sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
+        let (has, active) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.run.desired_proxy || sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
         if has && active {
             if let Err(e) = ensure_core(shared) { push_log(shared, &format!("level=error 内核启动失败：{}", e)); }
         }
@@ -2968,25 +3470,35 @@ fn clipboard_read() -> String {
 }
 fn open_path(path: &Path) {
     #[cfg(target_os = "macos")]
-    { let _ = Command::new("open").arg(path).spawn(); }
+    let spawned = Command::new("open").arg(path).spawn();
     #[cfg(target_os = "linux")]
-    { let _ = Command::new("xdg-open").arg(path).spawn(); }
+    let spawned = Command::new("xdg-open").arg(path).spawn();
     #[cfg(target_os = "windows")]
-    { let _ = Command::new("explorer").arg(path).spawn(); }
+    let spawned = Command::new("explorer").arg(path).spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let spawned: std::io::Result<std::process::Child> = Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "unsupported platform"));
+    // 子进程必须 wait 回收，否则每次打开目录/日志都留一个僵尸进程；
+    // spawn 失败（open 不存在等）就静默丢弃，不拖垮调用方
+    if let Ok(mut child) = spawned {
+        let _ = std::thread::spawn(move || { let _ = child.wait(); });
+    }
 }
 
 
 // ---- 界面热更新（不用打包）----
 // Tauri 包内界面是编译时嵌进去的，改 App.vue 原本必须重新打包。热更新做法与 V1 一致：
-// Rust 起一个只绑 127.0.0.1:46619 的静态服务器托管桌面源码的 renderer-dist，
-// 窗口导航到 http://127.0.0.1:46619/ 加载界面；2 秒轮询 index.html 的 mtime+size，
-// 同步了新构建就自动刷新。改界面只需同步 renderer-dist 到 ~/Desktop/VueClashMimoV2/，
-// 不用打包、不用重启。Rust 后端改动仍需打包一次（这次打包后热更新才生效）。
-// 桌面源码不存在/服务器起不来时退回包内界面，不影响使用。IPC 权限由
+// Rust 起一个只绑 127.0.0.1:46619 的静态服务器托管数据目录的 renderer-dist，
+// 窗口导航到 http://127.0.0.1:46619/ 加载界面；2 秒轮询 index.html 内容哈希，
+// 同步了新构建就自动刷新。改界面只需同步 renderer-dist 到
+// ~/Library/Application Support/VueClashMimoV2/renderer-dist/，不用打包、不用重启。
+// 绝不读 ~/Desktop：桌面是 macOS TCC 保护目录，未签名/adhoc 签名每次打包
+// 身份都变，每次启动读桌面都会弹「访问桌面文件夹」权限框（2026-12-22 用户反馈）。
+// 数据目录不在 TCC 保护范围，启动不弹框。热更新目录不存在/服务器起不来时
+// 退回包内界面，不影响使用。IPC 权限由
 // capabilities/default.json 的 remote urls 放行这个本地 origin。
 fn hot_dist_dir() -> PathBuf {
     if let Ok(d) = std::env::var("VUECLASHMIMO_V2_RENDERER") { if !d.is_empty() { return PathBuf::from(d); } }
-    home_dir().join("Desktop").join("VueClashMimoV2").join("renderer-dist")
+    data_dir().join("renderer-dist")
 }
 fn hot_sig(index: &Path) -> String {
     // 按内容哈希判变化，不看 mtime：同步工具 touch/重写相同内容不触发整页重载（首页闪烁根源之一）
@@ -3034,7 +3546,9 @@ fn hot_resolve(dist: &Path, raw_path: &str) -> Option<PathBuf> {
         if part == ".." || part.contains('\\') { return None; }
         out.push(part);
     }
-    if out.is_dir() { out.push("index.html"); }
+    // 根路径/目录路径一律落到 index.html：不能只靠 out.is_dir() 判断，
+    // 目录不存在或刚被替换时 is_dir 为 false，会把目录本身当文件去读导致 404
+    if out.is_dir() || decoded.ends_with('/') { out.push("index.html"); }
     Some(out)
 }
 fn serve_hot_conn(mut stream: std::net::TcpStream, dist: &Path) {
@@ -3069,7 +3583,16 @@ fn serve_hot_conn(mut stream: std::net::TcpStream, dist: &Path) {
     };
     if !host_ok { reply(&mut stream, "403 Forbidden", "text/plain", b"forbidden"); return; }
     if method != "GET" && method != "HEAD" { reply(&mut stream, "405 Method Not Allowed", "text/plain", b"method"); return; }
-    match hot_resolve(dist, raw_path).and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
+    // 词法检查之后再做真实路径校验：dist 目录内的符号链接若指向目录外（如 state.json），
+    // canonicalize 后不在 root 下，一律拒绝；单文件上限 64MB，防超大文件整读进内存
+    match hot_resolve(dist, raw_path).and_then(|f| {
+        let root = std::fs::canonicalize(dist).ok()?;
+        let target = std::fs::canonicalize(&f).ok()?;
+        if !target.starts_with(&root) { return None; }
+        let meta = std::fs::metadata(&target).ok()?;
+        if !meta.is_file() || meta.len() > 64 * 1024 * 1024 { return None; }
+        std::fs::read(&target).ok().map(|b| (target, b))
+    }) {
         Some((f, body)) => reply(&mut stream, "200 OK", hot_mime(&f), &body),
         None => reply(&mut stream, "404 Not Found", "text/plain", b"not found"),
     }
@@ -3078,7 +3601,7 @@ fn start_hot_update(shared: &SharedState, app: &AppHandle) {
     let dist = hot_dist_dir();
     let index = dist.join("index.html");
     if !index.is_file() {
-        push_log(shared, &format!("界面热更新：桌面源码 {} 不存在，使用包内界面（同步 renderer-dist 后重启即热更新）", index.display()));
+        push_log(shared, &format!("界面热更新：数据目录 {} 不存在，使用包内界面（同步 renderer-dist 到数据目录后重启即热更新，不读桌面、不弹桌面权限）", index.display()));
         return;
     }
     let listener = match std::net::TcpListener::bind(("127.0.0.1", HOT_PORT)) {
@@ -3101,7 +3624,7 @@ fn start_hot_update(shared: &SharedState, app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         if let Ok(u) = tauri::Url::parse(&url) {
             match w.navigate(u) {
-                Ok(()) => push_log(shared, &format!("界面热更新：已加载桌面源码 {}（改界面同步 renderer-dist 后自动刷新，不用打包）", dist.display())),
+                Ok(()) => push_log(shared, &format!("界面热更新：已加载数据目录 {}（改界面同步 renderer-dist 到数据目录后自动刷新，不用打包）", dist.display())),
                 Err(e) => push_log(shared, &format!("level=error 界面热更新导航失败：{}，使用包内界面", e)),
             }
         }
@@ -3142,7 +3665,7 @@ async fn bridge(channel: String, arg: Value, state: State<'_, SharedState>) -> R
     if let Err(e) = &result {
         // 后端通道失败写 error.log（同错 60 秒去重）；CONFLICT 是接管确认的正常流程，不算错误
         if ch != "client-error" && !e.starts_with("CONFLICT:") {
-            push_log(&shared_err, &format!("level=error 通道 {} 失败：{}", ch, e));
+            push_log(&shared_err, &format!("level=error [{}] 通道 {} 失败：{}", crate::ipc::classify_error(e).as_str(), ch, e));
         }
     }
     result
@@ -3224,16 +3747,16 @@ pub fn run() {
     let single_listener = single_instance_gate();
     let (state, recovered) = load_state_recover();
     let shared: SharedState = Arc::new(Mutex::new(Shared {
+        run: RunState::new(state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)),
         state, logs: Vec::new(), core: None, core_pid: 0, core_started_at: 0,
-        core_elevated: false, core_stopping: false, quitting: false,
-        desired_running: false, we_set_proxy: false, prev_snapshot: None,
+        quitting: false, we_set_proxy: false, prev_snapshot: None,
         ip_check_port: IP_CHECK_START, last_totals: (0, 0, 0), speed: json!({}),
         last_proxy_speed: None, traffic: None, traffic_dirty: false, traffic_saved_at: 0,
         poll_fail_logged: false, last_callback_alert_at: 0, node_switch_at: 0,
         node_switching: false, log_write_count: 0, app: None, net_cache: None,
         traffic_prev: HashMap::new(), proxy_cache: None, recovered_from: recovered,
         last_unsupported_key: String::new(), tun_learn_deadline: 0,
-        last_error_log_key: String::new(), last_error_log_at: 0, pending_focus: false,
+        last_error_log_key: String::new(), last_error_log_at: 0, pending_focus: false, config_fingerprint: 0, core_log_offset: u64::MAX,
     }));
     if let Some(listener) = single_listener {
         start_single_instance_listener(listener, shared.clone());
@@ -3264,7 +3787,7 @@ pub fn run() {
                     push_log(&s3, &format!("首次启动只从 V1 复制了订阅 URL：{}，共 {} 条；V2 独立数据目录 {}，节点由 V2 自己下载，之后两版互不影响",
                         recovered.join("、"), n_sub, data_dir().display()));
                 }
-                if has_sub {
+                {
                     if !recovered.is_empty() {
                     // 只复制了 URL：V2 自己下载节点写入自己的 state，不用 V1 的 raw
                     let urls: Vec<(String,String)> = { let sh = s3.lock().unwrap(); subs(&sh.state).iter().filter_map(|s| Some((s.get("id")?.as_str()?.to_string(), s.get("url")?.as_str()?.to_string()))).collect() };
@@ -3279,17 +3802,14 @@ pub fn run() {
                     let port = state_port(&s3);
                     let ours = states.as_array().map(|a| a.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| is_ours(x, port)).unwrap_or(false)))).unwrap_or(false);
                     let tun_on = s3.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if ours || tun_on {
-                        if ours { let mut sh = s3.lock().unwrap(); sh.desired_running = true; sh.we_set_proxy = true; }
-                        match ensure_core(&s3) {
-                            Ok(m) => push_log(&s3, &format!("{}（系统代理/TUN 已开，启动恢复内核）", m)),
-                            Err(e) => push_log(&s3, &format!("level=error 内核自动启动失败：{}", e)),
-                        }
-                    } else {
-                        push_log(&s3, "V2 闲置：系统代理未开、TUN 未开，不启动内核，不占用另一版；点开系统代理时才起内核");
+                    // 内核常驻（抄 Clash Verge）：有订阅就起内核，系统代理/TUN 开关只改指向/配置
+                    if ours { let mut sh = s3.lock().unwrap(); sh.run.desired_proxy = true; sh.we_set_proxy = true; }
+                    match ensure_core(&s3) {
+                        Ok(m) => push_log(&s3, &format!("{}（内核常驻，系统代理{}、TUN{}）", m,
+                            if ours { "已开" } else { "未开" }, if tun_on { "已开" } else { "未开" })),
+                        Err(e) => push_log(&s3, &format!("level=error 内核自动启动失败：{}", e)),
                     }
-                } else {
-                    push_log(&s3, "level=error 打开软件未找到订阅：V1 旧目录也没有可复制的订阅，系统代理/TUN 已禁止打开，先到「订阅」页导入");
+                    if !has_sub { push_log(&s3, "level=warning 打开软件未找到订阅：内核以直连空配置常驻，先到「订阅」页导入，导入后热重载生效"); }
                 }
             });
             Ok(())
@@ -3426,6 +3946,31 @@ mod tests {
         assert!(normalize_rule("FOO,x,PROXY").is_none());
     }
     #[test]
+    fn tun_takeover_split_routes() {
+        // macOS mihomo auto-route：default 仍走 en1，分流 0/1+128.0/1 走 utun
+        let ifc = "en1: flags=8863<UP> mtu 1500\n\tinet 192.168.1.10 netmask 0xffffff00\nutun4: flags=8051<UP> mtu 1500\n\tinet 198.19.0.1 --> 198.19.0.1 netmask 0xffff0000\n";
+        let netstat = "Destination Gateway Flags Netif Expire\ndefault 192.168.1.1 UGScg en1\n0/1 link#21 UCS utun4\n128.0/1 link#21 UCS utun4\n";
+        let route = "   gateway: 192.168.1.1\n  interface: en1\n";
+        assert_eq!(tun_takeover_iface(ifc, netstat, route).as_deref(), Some("utun4"));
+        // 只有一条分流路由不算接管
+        let netstat1 = "default 192.168.1.1 UGScg en1\n0/1 link#21 UCS utun4\n";
+        assert_eq!(tun_takeover_iface(ifc, netstat1, route), None);
+        // 无 198.19.0.1 的 utun 不算（CV 的 198.18 utun 不能冒充）
+        let ifc_cv = "utun3: flags=8051<UP> mtu 1500\n\tinet 198.18.0.9 --> 198.18.0.9 netmask 0xfffe0000\n";
+        assert_eq!(tun_takeover_iface(ifc_cv, netstat, route), None);
+        // default 直接走 utun 也算
+        let route_utun = "  interface: utun4\n";
+        assert_eq!(tun_takeover_iface(ifc, "", route_utun).as_deref(), Some("utun4"));
+        // 真机 2026-12-22 12:14 实测：route-exclude 127/8 时拆成多条分流路由，
+        // 网关 198.19.0.1 走 utun7，default 仍 en1 —— 必须判接管（旧两条 /1 判定误杀）
+        let ifc7 = "en1: flags=8863<UP> mtu 1500\n\tinet 192.168.5.10 netmask 0xffffff00\nutun7: flags=8051<UP> mtu 1500\n\tinet 198.19.0.1 --> 198.19.0.1 netmask 0xffff0000\n";
+        let netstat_real = "Destination Gateway Flags Netif Expire\ndefault 192.168.5.1 UGScg en1\n1 198.19.0.1 UGSc utun7\n2/7 198.19.0.1 UGSc utun7\n4/6 198.19.0.1 UGSc utun7\n8/5 198.19.0.1 UGSc utun7\n16/4 198.19.0.1 UGSc utun7\n32/3 198.19.0.1 UGSc utun7\n64/2 198.19.0.1 UGSc utun7\n128.0/1 198.19.0.1 UGSc utun7\n198.19/16 link#21 UCS utun7\n";
+        assert_eq!(tun_takeover_iface(ifc7, netstat_real, route).as_deref(), Some("utun7"));
+        // 只有零星细路由走 utun 不算接管
+        let netstat_thin = "default 192.168.5.1 UGScg en1\n198.19/16 link#21 UCS utun7\n";
+        assert_eq!(tun_takeover_iface(ifc7, netstat_thin, route), None);
+    }
+    #[test]
     fn majority_pick() {
         assert_eq!(majority(&["a".into(), "b".into(), "a".into()]), "a");
     }
@@ -3434,14 +3979,15 @@ mod tests {
         let mut state = default_state();
         state["subscriptions"] = json!([{"id":"s1","name":"JHelp","raw":"proxies:\n  - name: 美国01\n    type: vless\n    server: a.com\n    port: 443\n    uuid: u1\n  - name: 香港01\n    type: shadowsocks\n    server: b.com\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n  - MATCH,PROXY\n"}]);
         let shared: SharedState = Arc::new(Mutex::new(Shared {
-            state, logs: vec![], core: None, core_pid: 0, core_started_at: 0, core_elevated: false,
-            core_stopping: false, quitting: false, desired_running: false, we_set_proxy: false,
+            run: RunState::default(),
+            state, logs: vec![], core: None, core_pid: 0, core_started_at: 0,
+            quitting: false, we_set_proxy: false,
             prev_snapshot: None, ip_check_port: IP_CHECK_START, last_totals: (0,0,0), speed: json!({}),
             last_proxy_speed: None, traffic: None, traffic_dirty: false, traffic_saved_at: 0,
             poll_fail_logged: false, last_callback_alert_at: 0, node_switch_at: 0, node_switching: false,
             log_write_count: 0, app: None, net_cache: None, traffic_prev: HashMap::new(),
             proxy_cache: None, recovered_from: vec![], last_unsupported_key: String::new(), tun_learn_deadline: 0,
-        last_error_log_key: String::new(), last_error_log_at: 0, pending_focus: false,
+        last_error_log_key: String::new(), last_error_log_at: 0, pending_focus: false, config_fingerprint: 0, core_log_offset: u64::MAX,
         }));
         let cfg = build_config(&shared).unwrap();
         let groups = cfg["proxy-groups"].as_array().unwrap();

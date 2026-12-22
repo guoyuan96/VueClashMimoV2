@@ -150,3 +150,152 @@
 - 修复：ensure_core 瞬时失败 1 秒后自动重试一次（端口冲突/授权取消/内核缺失不重试，端口预检原有）；start_all 失败回滚系统代理（快照还原）+清终端注入+停闲置内核；开关下方浅红框显示失败原因。单测 20/20、vite build PASS；Rust VM 无 rustfmt/cargo 环境未编译检查。Rust 改动需打包一次，界面热更新。
 
 // 2026-12-21 全量审计优化：P0 闲置轮询不再拉起内核（仅代理/TUN开时自愈）、测速/接管失败界面可见、UUID安全切片、系统代理缓存5s。
+
+- 2026-12-21 GitHub 完整入库：二进制资产（brand-v2.png, src/cat.png, src-tauri/icons/32x32.png, src-tauri/icons/64x64.png, src-tauri/icons/128x128.png, src-tauri/icons/128x128@2x.png, src-tauri/icons/icon.png, src-tauri/icons/icon.icns, src-tauri/icons/icon.ico）以 base64 文本存 `assets/*.b64`，`node scripts/restore-assets.mjs` 还原并校验 sha256；`npm run pack` 自动先还原。fresh clone 可直接打包。
+
+## 2026-12-21 22:59 TUN 打不开、不能正常上网
+- 真机证据：error.log/core.log 全程无 TUN 记录；内核在跑、系统代理流量进 45617，但大量 dial PROXY context deadline exceeded（22:10-22:31），代理 IP 偶能查到（洛杉矶/日本）。V2 窗口未开，用户已切 Clash Verge。
+- 根因：toggleTun/接管确认用了 window.confirm，Tauri WKWebView 不弹框直接返回 false，点击 TUN 静默返回，后端从未收到请求、日志无痕。
+- 修复：应用内确认框 askConfirm（TUN/接管共用），window.alert 改 toggleError 可见提示；后端 tun 通道先记「TUN 开关请求」日志。单测新增回归。
+- 未验证：真机点 TUN 弹确认框→管理员授权→utun 接管；上网超时需 TUN/节点复测，Clash Verge 同时开会抢系统代理/DNS，复测前先关 Verge。
+
+## 2026-12-21 23:03 TUN 输密码后内核立即退出（真机）
+- 证据：core.log 两次「TUN 内核已以管理员权限启动 pid=48347/48421」后紧跟 `nohup: can't detach from console: No such process`，无任何 mihomo 启动日志，20 秒控制口超时、重试后报立即退出。
+- 根因1：osascript do shell script 无控制终端，macOS nohup 报错后直接退出，内核根本没跑（V1 抄来的写法）。
+- 根因2：TUN 状态先落盘、等密码期间 core_pid=0，轮询误判内核不在并发再起第二个提权内核，弹两次密码抢端口。
+- 修复：提权启动改 `/usr/bin/perl -e 'use POSIX qw(setsid); setsid(); exec @ARGV'` 脱离会话；start_core 加 core_starting 启动互斥，后来者等启动结束。单测 22/22。Rust 需打包真机验证。
+
+- 2026-12-21 窗口太大：1120×740+侧栏210+菜单19.5px/52px。改980×660/176/16px/44px，卡片padding收紧，首页两列顺序不变。
+
+- 2026-12-21 首页代理 IP/内核卡边框错位：两列 flex 比例不同且 660 高触发矮窗断点取消等高。改同一 CSS 网格行放置（IP/内核第 3 行），回归测试锁定。
+
+- 2026-12-21 TUN 每次输密码、不能指纹：根因是每次 osascript 临时提权（该对话框只认密码、不给 Touch ID），而 Clash Verge 装了常驻特权助手（LaunchDaemon `/Library/LaunchDaemons/io.github.clashverge.helper.plist` + `/Library/PrivilegedHelperTools/` + IPC），装时授权一次、之后免密。修复：V2 首次开 TUN 时一次授权安装特权助手脚本 + sudoers NOPASSWD 规则（visudo 校验），之后开/关走 `sudo -n` 助手免密；助手校验内核名/配置目录/日志路径，pidfile 进程名含 mihomo 才 kill；安装取消直接报错不弹第二次，助手不可用回退旧输密码路径。助手脚本已 sh -n + 坏路径拒绝实测；Rust 需打包真机验证（首次装助手、第二次开 TUN 不弹密码）。
+
+- 2026-12-21 TUN 端口冲突 45617/19091/1054（真机 23:15）：关 TUN 自动恢复系统代理失败、再开 TUN 也冲突。根因两处：① stop_core 对 root 内核只发 kill 不等退出，紧接着 ensure_core 起新内核，旧内核还在拆虚拟网卡占着端口；② 端口预检在特权助手复用/回收之前，App 重启后 pid 记录丢失的孤儿 root 内核占端口时永远报冲突、无清理路径。修复：stop 提权分支 wait_ports_free 最多 5 秒；start_core_inner 端口被占先 reclaim_stale_core（助手 sudo -n stop → lsof 找监听进程、命令行含 mihomo+VueClashMimoV2 才 kill，root 残留且助手不可用才提权杀已核实 pid），回收成功继续启动。单测 25/25；VM 无 cargo，Rust 需打包真机验证（关 TUN 自动恢复代理不再冲突、残留内核时开 TUN 自动回收）。
+  - 真机日志时间线（core.log）：23:14:06 TUN 开启→特权助手安装→23:14:10 TUN 内核 pid=55304 以管理员权限启动成功（TUN 本身已通）；23:14:15 关 TUN→23:14:16.041 Mihomo shutting down→同一毫秒自动恢复系统代理报 45617/19091/1054 冲突；23:14:33–42 再开 TUN 四次报 45617/19091 冲突（旧内核未退净）；23:15:05 端口释放后普通内核才起来。修复后关 TUN 会等端口释放、开 TUN 先回收残留。
+
+## 2026-12-21 23:16 TUN开成功不知接管/关报错冲突/再开又密码
+- 真机日志：23:14:10 特权助手已安装、TUN内核管理员启动、[TUN] default interface en1；23:14:15关TUN，旧包不等端口释放就恢复系统代理，45617/19091/1054冲突；之后再开也冲突。助手其实已装好，之后本应零密码，冲突是残留/异步退出未等。
+- 修复：stop等端口释放+启动前回收残留（上一轮）；本轮删掉启动/停止/回收三处 osascript 回退弹密码（只剩装助手一处，你机器已装好=之后零密码）；孤儿root内核pid丢失也能助手stop；TUN启动后验证接管：utun带198.18.0.1且默认路由走该utun，日志写「TUN 已接管数据包：虚拟网卡 utunX」，验证不到报错停内核不假成功。
+- 验证：单测26/26，cargo check aarch64-apple-darwin通过。未真机验证，需打包后开/关/再开TUN确认零密码+日志接管行。
+
+## 2026-12-21 TUN关闭恢复失败：内核正在启动中
+- 现象：关TUN自动恢复系统代理报“内核正在启动中，请稍后再试”。
+- 根因：start_core互斥等待者等到core_starting变false但内核没跑时直接报错，不接手启动。
+- 修复：等待循环中一旦空闲就 claim core_starting 自己启动；仅等满120秒才报错。
+
+## 2026-12-21 23:23 TUN关了杀内核丢包（对标Clash Verge源码修）
+- Clash Verge源码：feat/proxy.rs toggle_tun_mode只patch enable_tun_mode；feat/effects.rs Tun=>[ClashConfig]（macOS不RestartCore）；executor ClashConfig=>update_config_in_patch热重载；core/service.rs特权服务常驻，内核始终root运行。系统代理是独立Effect，不随TUN杀内核。
+- V2旧写法：关TUN stop_core杀root内核再ensure_core起普通内核，中间系统代理指死端口丢包、端口未释放冲突、恢复失败就没网。
+- 修复：elevated内核运行中TUN开/关只write_config+PUT /configs?force热重载+接管验证，失败回滚配置不杀内核；普通内核开TUN才重启为root一次。未真机验证，需打包。
+
+## 2026-12-21 抄ClashVerge 6条优化（状态机/事务/常驻/拆分/IPC/点测）
+- 根因复盘：今晚 TUN 一串故障（confirm 静默、nohup、双启动、杀内核丢包、端口冲突、密码反复）源于缺 Clash Verge 三样纪律：RunState 单一事实源、配置事务回滚、内核常驻热重载。
+- 修复：新增 runstate.rs（散落 desired_running/core_starting/core_stopping/core_elevated 全删，裁决 should_resident/tun_hot_reload_only/claim_start 一处）；config_tx.rs（mihomo -t 校验不过旧配置不动、原子 rename、.bak 回滚、指纹缓存；所有 PUT /configs 只在 reload_config_tx）；内核常驻（启动即起、关代理/TUN/测速/被接管让出都不杀、reload_core 只热重载，普通内核开 TUN 才换 root 一次）；前端六页+ConfirmDialog 拆组件（模板逐字搬移）；ipc.rs（44 通道表、类型化参数、错误码 CONFLICT/PORT_CONFLICT/NO_SUBSCRIPTION/PRIVILEGE_REQUIRED/CORE_NOT_READY/INVALID_ARG 进 error.log）；docs/真机点测清单.md。
+- 顺带修：start_core 循环变量 `_` 被引用（all-targets 编译错误，旧代码从未真编译过这一行）。
+- 验证：单测 29/29，cargo check --target aarch64-apple-darwin --all-targets 零警告（fake-cc+占位内核文件，验后已删），vite build + render PASS。未真机验证：打包后按点测清单逐项点（常驻内存、关代理不断网、TUN 开关零密码、坏配置回滚）。
+
+## 2026-12-21 规则页增删未接线
+- 后端 add-rule/delete-rule/restore-rules 与界面函数都在，规则页模板没挂输入框/按钮，真机无入口。已接线并同步，热更新生效，真机待点。
+
+## 2026-12-22 TUN接管验证地址写死198.18.0.1（V2应为198.19.0.1）
+- 根因：mihomo TUN 网卡地址跟 dns.fake-ip-range 走，V2 fake-ip 段是 198.19.0.1/16（与 V1/Clash Verge 的 198.18 段隔离），utun inet 是 198.19.0.1；verify_tun_takeover 却写死找 inet 198.18.0.1，TUN 真接管了也永远验不过、误报未接管并回滚。
+- 修复：验证地址改 198.19.0.1（注释/错误日志同步），单测回归锁 inet 198.19.0.1 + 禁止 inet 198.18.0.1 + fake-ip-range 一致性；点测清单同步。Rust 改动需打包真机复测。
+
+## 2026-12-22 接管后全机没网
+真机：当前节点测速 336ms 但 dial PROXY 全超时（ip-api/ipinfo/ipify），接管系统代理后 CV 断开、V2 没网、Muse 断连。根因：接管前不验节点真通，测速用 http generate_204 被劫持假活，自动切换又被「测速还活」否决。修复：https 测速、接管前验证/换活节点/无活节点不接管保留原设置、dial 超时强制换其它节点。单测 30/30，未真机验证，需打包。
+
+## 2026-12-22 TUN 19091 残留冲突
+- 只报19091、lsof无监听：控制口TIME_WAIT使bind误判占用。port_free改连接探测；reclaim三轮TERM/KILL+助手stop；ensure_core冲突2秒重试。
+
+## 2026-12-22 CV TUN逐行对照：普通内核换root是残留冲突源头
+- CV源码：feat/proxy.rs toggle_tun_mode只patch enable_tun_mode；feat/effects.rs Tun=>ClashConfig（macOS不RestartCore）；feat/executor.rs ClashConfig=>update_config_in_patch事务热重载；core/manager/lifecycle.rs startup_decision Service Ready恒Service（与TUN无关），start_core_inner已运行即no-op，stop只在退出/重启/换核且先清系统代理，sidecar停等exit回执5秒，控制口走unix socket不占TCP。
+- V2偏差：助手已装但TUN关时仍起普通内核，开TUN stop_core换root、关TUN又...每次启停撞45617/19091残留（19091 TIME_WAIT误判已由并行修复改连接探测）。
+- 修复：use_elevated=tun||tun_helper_ready()，助手已装恒root常驻、TUN只热重载；助手未装且TUN关不弹密码起普通内核。认领残留root内核后reload_config_tx同步配置。助手脚本v2：scan_pids认领/stop pidfile丢失的本应用mihomo残留（新装生效，已装v1靠恒root常驻不再产生换核残留，不强制重装弹密码）。
+- 验证：助手脚本sh -n+status+bad bin拒绝实测，单测见README。未真机验证，需打包。
+
+## 2026-12-22 首页代理 IP 不显示（一直空白）
+- 真机日志：11:46–11:54 多次查代理 IP 失败 HTTP 502，三站 dial PROXY 全 context deadline exceeded（当前节点假活）；11:54:33 自动切换到美国硅谷8 后 11:54:42 查到 IP 并显示。
+- 根因：查询失败前端静默吞掉、IP 卡空白无原因、无自动重试，只能等节点切换/手动刷新；且系统代理/TUN 关时 loadIpInfo 直接返回不查，与内核常驻 + ip-check 专用入口强制走 PROXY 的新架构矛盾，手动刷新还误报「内核未运行」。
+- 修复：内核常驻即可查（不看系统代理/TUN 开关）；失败原因红字显示在 IP 卡（不弹框、保留上次结果）；无结果时 15 秒后自动重试（refresh 周期检查，节点自动切换/内核恢复后自动补查）。单测 31/31，vite build PASS，界面热更新同步桌面。
+
+- 2026-12-22 TUN 关自动恢复/打开系统代理与内核随订阅启停是耦合错误：CV 两开关各 patch 一字段（Tun=>ClashConfig 热重载、SystemProxy 独立 Effect），内核 setup 起、quit 停。已删 restore_proxy 与 TUN 通道内 set_system_proxy，should_resident 只看 quitting，无订阅空配置常驻，删光订阅不杀内核。未真机验证，需打包。
+
+## 2026-12-22 每次打包启动弹访问桌面权限
+- 根因：热更新 hot_dist_dir 指向 ~/Desktop/VueClashMimoV2/renderer-dist，每次启动读桌面；桌面是 macOS TCC 保护目录，未签名/adhoc 签名每次打包 App 身份都变，TCC 当新 App 重新弹框。加 NSDesktopFolderUsageDescription 也没用，仍每次弹。
+- 修复：hot_dist_dir 改数据目录 ~/Library/Application Support/VueClashMimoV2/renderer-dist（不在 TCC 保护范围），代码内零 Desktop 路径；以后界面热更新同步到数据目录（assets 先、index.html 最后），桌面源码只放源码。单测 34/34 回归锁禁止 join("Desktop")。Rust 改动需打包一次，之后启动不再弹桌面权限；未真机验证。
+
+## 2026-12-22 首页当前节点/代理IP右侧空白浪费
+- 右列 1.75fr（980窗约502px）但内容短左对齐，右半边空白。改 1.18fr/1.32fr，右列约409px，宽度匀给左列；自动选择下拉 min-width 420→380px 不超卡宽。界面热更新。
+
+## 2026-12-22 打开软件查IP报「内核未运行」假失败
+- 真机 12:02:24 新包启动加载数据目录界面，12:02:25 界面查 IP 报内核未运行，12:02:25.7 轮询才拉内核，12:02:31 内核起来。根因：proxy_info 见内核没跑直接报错，不等 setup/轮询的 ensure_core，启动竞态必现。
+- 修复：proxy_info 内核没跑时先 ensure_core（启动互斥防并发），成功继续查 IP，失败报「内核未运行且自动拉起失败：真实原因」。单测 36/36。Rust 改动需打包，未真机验证。
+
+## 2026-12-22 六页界面太大系统性紧凑
+- 用户：首页/节点/订阅/规则/日志/设置 6 页都太大。根因：2026-12-21「全字体放大」一档（正文15/页头58/菜单16/44/节点卡56/规则行44）叠在 980×660 窗口上，节点页滚动高 853、设置页 980 窗还差 4px 一屏、880 最小窗首页滚动高 974 且品牌名溢出侧栏 3px。
+- 修复：App.vue 末尾追加紧凑覆盖块（不改历史块）：正文14/1.4、页头46/标题18、页面边距6/8、菜单15/38、开关42×25、按钮5/12、输入/搜索行32高、首页卡8/11+gap8、自动选择38高、节点卡48高、订阅导入32高/流量图52高/订阅卡标题16.5、规则行36、日志12.5/1.55、设置行4/7；日志/规则列表 max-height 改 calc(100vh-205/190px) 用满窗口；880 品牌12px/图标26px。模板内联 margin 同步收（节点协议卡 8→6、规则/日志 kv 4/10→3/8）。结构/颜色/延迟浅色/1.18+1.32 列宽/IP 与内核同行对齐不变，未改 Rust。
+- 验证：单测新增紧凑回归锁（全套见 README 当日条目）、vite build、官方 render PASS；Electron 假桥 mock 数据截图 980×660+880×600 六页：980 节点页滚动高 853→704、设置/订阅/规则/日志一屏放下，880 首页 974→831、节点 1045→704、设置 1179→988；两尺寸无横向溢出，980 首页 IP/内核顶底同线（384/654），品牌右边距 980:32px/880:28px。未真机验证：Mac 字体比 VM 宽，热更新后需真机看六页是否合眼、880 品牌是否贴边。
+
+## 2026-12-22 12:02 真机四项全失败（系统代理/TUN/内核/查IP）逐项根因
+- 真机日志时间线（CST）：12:02:24 新包启动、12:02:31 root 内核常驻 pid=66799 起；
+  12:02:48 起查 IP 三站 dial PROXY 全 context deadline exceeded→502；
+  12:04:08-52 点 TUN 五次，每次 5.4 秒判「未接管」回滚；
+  12:04:39/43/54 接管前验证报当前节点美国硅谷 https 测速 167-200ms「真通」；
+  12:04:41 看门狗「系统代理被关闭，自动恢复为 127.0.0.1:45617」；12:06:32 内核关。
+- TUN 根因（验证假阴性）：TUN 其实已接管——core.log 有 198.19.0.1 源地址流量进内核
+  （match Match/DomainSuffix）。macOS mihomo auto-route 不改 default 路由，
+  加分流路由 0.0.0.0/1+128.0.0.0/1 走 utun（netstat 显示 0/1、128.0/1）；
+  verify_tun_takeover 只认 route get default 走 utun，永远验不过、每次回滚。
+  修复：tun_takeover_iface 纯函数认 default 走 utun 或两条 /1 分流都走该 utun，
+  失败日志带路由证据；Rust 单测+独立 rustc 实测分流格式。
+- 查IP/系统代理根因（死节点假活+换节点不落盘+root 日志盲区）：当前节点美国硅谷
+  gstatic 测速活、真实 dial 全超时。11:54 自动切换到美国硅谷8 后查 IP 成功，
+  但切换只改内核 API 选择没落盘 state，11:59/12:02 重启 apply_selection 选回死节点；
+  且 root 内核日志由助手直写 core.log 不过 push_log，maybe_switch_on_timeout
+  对 root 内核是死代码，几十条 dial 超时一次没换。修复三处：自动切换落盘
+  selectedGroup/selectedNode；polling 尾随 core.log 新增 mihomo 行查 dial 超时；
+  proxy_info 查 IP 失败直接触发换节点（30 秒冷却）。接管前验证改真流量查出口 IP
+  （ip-check 入口强制 PROXY），不通换候选并复核、最多 3 个，不再只看测速。
+- 系统代理根因（看门狗抢回）：CV enable_proxy_guard 默认关；V2 看门狗却在系统代理
+  被外部关闭后 5 秒自动恢复，和用户/Clash Verge 打架。修复：被外部关闭或被接管都
+  同步意愿为关、不抢回、清终端注入，内核常驻不杀。
+- 内核：本轮内核其实一直活着（pid=66799、控制口/查IP入口都响应，502 是节点 dial
+  超时不是内核死）；但 core_running 对 root 内核只看 pid 记录，进程真死了会假报
+  运行中且轮询不自愈。修复：kill -0 探活（Operation not permitted 算活），
+  死了清 pid/elevated 让轮询拉起。
+- 验证：npm test 38/38；cargo check --target aarch64-apple-darwin --all-targets
+  exit=0 零警告（假 cc+占位内核，查完已删）；TUN 解析独立 rustc 断言过。
+  Rust 改动需打包真机复测：开系统代理应真查 IP 换到活节点、TUN 开日志出现
+  「分流路由走 utunX」、关系统代理不被抢回、查 IP 不再连环 502。
+
+## 2026-12-22 热更新改数据目录后仍弹访问桌面：CARGO_MANIFEST_DIR 烘焙桌面路径
+- 现象：12:02 新包（热更新已读数据目录）启动仍弹「访问桌面文件夹」，用户 12:14 追问。
+- 根因：core_bin() 与 write_config() 的 geo 候选无条件先拼 env!("CARGO_MANIFEST_DIR")/../core 并 exists() 探测。CARGO_MANIFEST_DIR 是编译机源码绝对路径，用户机打包=~/Desktop/VueClashMimoV2/src-tauri，探的就是桌面源码 core/；桌面 TCC 保护+adhoc 签名每次打包身份变，每次启动必弹。且探测命中时用桌面源码内核、不用包内 resource 内核。
+- 全查：src/src-tauri/tauri.conf/capabilities/vite/index/scripts 内 Desktop/Downloads/Documents/home_dir 引用，除注释与 speed-test 的 ubuntu-desktop ISO URL 外，运行时路径只有这两处 CARGO_MANIFEST_DIR；其余全在 Application Support/VueClashMimoV2、LaunchAgents、.zshrc/.bashrc。
+- 修复：dev_core_dir() #[cfg(debug_assertions)] 才返回 manifest 路径，release 恒 None；core_bin 只认包内 resource_dir，兜底数据目录 mihomo/（不存在如实报错，绝不回桌面）；geo 候选同样门控。
+- 验证：单测 38/38（新增 CARGO_MANIFEST_DIR 只许 debug 门控、core_bin 内零引用回归锁）；cargo check aarch64 见同步报告。未真机验证，Rust 需打包后启动确认不弹。
+
+## 2026-12-22 TUN 确认弹框删除
+- 用户要求 TUN 不要弹框。toggleTun 删除 askConfirm 分支，点开关直接 call tun 通道；失败仍 toggleError 红字+error.log。系统代理接管确认（CONFLICT）保留应用内弹框。单测新增 toggleTun 内禁止 askConfirm 回归锁。界面热更新同步数据目录+桌面源码。
+
+## 2026-12-22 TUN 验证多条分流路由误杀（error.log 12:14 最新错误）
+- 现象：error.log 最新一条 12:14:19「TUN 未验证到接管…路由证据：default 192.168.5.1 en1 | 1 198.19.0.1 utun7 | 2/7 … utun7 | 4/6 … | 8/5 … | 16/4 …」，TUN 开 5 秒被回滚；core.log 同期有 198.19.0.1 源流量进内核，证明已接管。
+- 根因：tun 配置 route-exclude-address=["127.0.0.0/8"]，mihomo auto-route 排除该段后把分流路由拆成 1(/8)、2/7、4/6、8/5、16/4、32/3、64/2、128.0/1 共 8 条；验证只认 0/1+128.0/1 两条，永远差一条 0/1。上一轮修 default→两条 /1 时没拿真机 netstat 全表核对拆法。
+- 修复：tun_takeover_iface 按覆盖面判定——走该 utun 路由按前缀算覆盖地址数（同 dest 去重、前缀>16 不计），>=90% 判接管（真机 99.6%、两条 /1 为 100%、单条 /1 为 50% 不算）；verify 改查 route -n get 8.8.8.8 界面（只查表不发包），证据留 12 行。Rust 单测加真机 netstat 原文用例。
+- 同期日志核对：12:13:58 查 IP 502→触发自动换节点→12:14:01 切美国硅谷8→12:14:26 起接管前真流量验证查到出口 IP→12:14:50 代理 IP 三站一致显示。查 IP/系统代理/内核常驻这轮已通，剩下只有 TUN 验证误杀。
+- 验证：单测 38/38；cargo check --target aarch64-apple-darwin --all-targets 通过（fake-cc+占位内核，验后已删）。未真机验证，Rust 需打包后开 TUN 看日志「TUN 已接管数据包」。
+
+## 2026-12-22 全量代码扫描修复（#bug #崩溃 #并发 #错误提示 #优化）
+
+- `set_terminal_env`：`.zshrc/.bashrc` 被手工改坏（END 标记在 START 之前）时 `replace_range(a..end)` 会 panic 崩主进程；改为从 MARK 之后找 MARK_END，保证 end > a。
+- `load_state_recover`：state.json 半截/损坏（非对象 JSON）时此前静默用默认配置覆盖写回，丢用户订阅与设置；改为先备份 `state.json.corrupt-<pid>` 并写入 recovered 提示，再以默认值启动。
+- `config_tx`：`tmp_path` 由固定 pid 改为 pid+原子序号，消除 bridge 并发/后台线程同时 `write_config` 共用临时文件的竞态；`rollback` 改临时文件+rename 原子还原。
+- `trigger_node_switch`：线程内用 Drop 守卫复位 `node_switching`，线程 panic 也不会永久卡死自动切节点。
+- 热更新静态服务器：先做路径词法检查，再 `canonicalize` 校验真实路径必须位于 dist 目录内（防符号链接越界读 `state.json` 等文件），单文件上限 64MB；`hot_resolve` 对根路径/以 `/` 结尾路径即使目录暂不存在也落到 `index.html`（修复 `hot_resolve_path` 单测在 /tmp/dist 不存在时失败）。
+- `open_path`：子进程后台 `wait()` 回收，消除每次打开目录/日志留下的僵尸进程；spawn 失败静默不 panic。
+- 其他：`update-check` 网络失败/非 JSON/空数据友好中文提示。
+- 验证：`cargo test` 14/14、`npm test` 38/38、`vite build` 通过；Rust 改动需重新打包生效。
+
+## 更新日志
+- 2026-12-22 代码扫描修复：终端环境变量清理 panic 修复、state.json 损坏备份提示、配置临时文件并发唯一化与原子回滚、自动切节点守卫复位、热更新路径防符号链接越界与根路径修复、子进程回收。

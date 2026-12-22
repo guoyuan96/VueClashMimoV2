@@ -1,5 +1,6 @@
 <template>
 <div class="layout p-layout" :class="{closing:closingWindow}">
+  <ConfirmDialog v-model:confirm-box="confirmBox"/>
   <div class="p-shell">
   <aside class="p-aside">
     <div class="p-brand"><span class="p-brand-icon" aria-hidden="true"><img :src="catIcon" alt=""/></span><span class="p-brand-text"><b>ClashMimoV2</b></span></div>
@@ -28,88 +29,7 @@
 
 <div class="page-body">
 
-            <section v-if="page==='home'" class="p-home">
-        <div class="p-home-cols">
-          <div class="p-left-col">
-          <!-- 右列：当前节点 + 代理 IP -->
-          <div class="p-card p-node-card">
-            <div class="p-card-head p-node-head">
-              
-              <h2>当前节点</h2>
-              <span class="p-conn" :class="running ? 'on' : 'off'">● {{ switching ? '切换中…' : running ? '已连接' : '未连接' }}<template v-if="running">　{{ coreUptime }}</template></span>
-              <span class="p-head-spacer"></span>
-              <button class="p-link" :disabled="busy" @click="testCurrentNode"><Icon name="gauge"/> 测速</button>
-            </div>
-            <div v-if="!running && !tun" class="p-off-note">系统代理未开启 · 当前流量没有走这个节点；延迟是上次测速记录</div>
-            <div v-else-if="!running && tun" class="p-off-note tun-on">系统代理未开启，但 TUN 已开启 · 流量经虚拟网卡走这个节点</div>
-            <div class="p-node-grid">
-              <div class="p-node-info">
-                <div class="p-node-name-row">
-                  <span class="p-flag">{{ flagText }}</span>
-                  <span class="p-node-name"><span class="p-node-title node-swap" :key="currentNode"><b :title="displayNode(currentNode)">{{ displayNode(currentNode) ? cleanNodeName(currentNode) : '全球智能' }}</b><button class="delay p-node-delay" :class="testing.has(currentNode) ? 'testing' : delayClass(delayMs)" title="测速当前节点" @click="testCurrentNode">{{ testing.has(currentNode) ? 'test…' : (delayMs ? delayMs + 'ms' : 'Timeout') }}</button></span>
-                    <span class="p-tags"><i class="blue">{{ (nodeDetail?.type || nodeTypes[currentNode] || 'Http').toUpperCase() }}</i><i v-if="nodeDetail?.reality">REALITY</i><i v-else-if="nodeDetail?.network">{{ nodeDetail.network.toUpperCase() }}</i><i v-if="delayMs && delayMs<=300" class="green-text">● 优选节点</i></span>
-                  </span>
-                </div>
-                <div class="p-fastest">
-                  <div class="p-auto-wrap">
-                    <button class="p-auto-btn" :class="{open:autoMenuOpen}" @click.stop="autoMenuOpen=!autoMenuOpen">自动选择<span class="p-auto-chev"><Icon name="chevDown"/></span></button>
-                    <div v-if="autoMenuOpen" class="p-auto-menu" @click.stop>
-                      <button v-for="n in autoSelectNodes" :key="n" class="p-node-item p-auto-item" :class="{active:currentNode===n}" @click="pickAutoNode(n)">
-                        <span class="p-node-item-name" :title="displayNode(n)">{{ nodeLabel(n) }}<small v-if="currentNode===n" class="p-node-item-group">当前</small></span>
-                        <span v-if="testing.has(n)" class="delay testing">test…</span>
-                        <span v-else class="delay" :class="delayClass(delays[n])">{{ delays[n] ? delays[n] + 'ms' : '未测' }}</span>
-                      </button>
-                      <div v-if="!autoSelectNodes.length" class="p-node-empty">暂无节点，先导入订阅</div>
-                    </div>
-                  </div>
-                  <div v-for="n in homeFastestNodes" :key="n" class="p-node-item p-fastest-item" :class="{active:currentNode===n}">
-                    <span class="p-node-item-name" :title="displayNode(n)">{{ nodeLabel(n) }}<small v-if="currentNode===n" class="p-node-item-group">当前</small></span>
-                    <span v-if="testing.has(n)" class="delay testing">test…</span>
-                    <span v-else class="delay" :class="delayClass(delays[n])">{{ delays[n] ? delays[n] + 'ms' : '未测' }}</span>
-                  </div>
-                  <div v-if="!homeFastestNodes.length" class="p-node-empty">暂无节点，先导入订阅</div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="p-card">
-            <div class="p-card-head"><span class="p-head-icon"><Icon name="globe"/></span><h2>代理 IP</h2><span class="p-head-spacer"></span><button class="p-link" :disabled="ipLoading" title="经当前节点重新查询代理 IP" @click="loadIpInfo(true)"><svg v-if="ipLoading" class="refresh-icon spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg><svg v-else class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg> {{ ipLoading ? '查询中…' : '刷新' }}</button><button class="p-copy" title="复制" @click="copyText(ipInfo?.ip || '')"><Icon name="copy"/></button></div>
-            <div class="p-exit-row">
-              <div class="p-exit-info">
-                <div class="p-exit-ip node-swap" :key="ipInfo?.ip || ''">{{ ipInfo?.ip || (ipLoading ? '查询中…' : '') }}<i v-if="ipInfo?.ip">IPv4</i></div>
-                <div>{{ [ipInfo?.city, ipInfo?.country].filter(Boolean).join(', ') }}</div>
-                <div v-if="ipPlaceCn">{{ ipPlaceCn }}</div>
-                <div v-if="ipInfo?.provider" class="p-provider">服务商：{{ ipInfo.provider }}</div>
-              </div>
-            </div>
-          </div>
-          </div>
-          <!-- 左列：网络设置 + 代理模式 + 内核 -->
-          <div class="p-right-col">
-            <div class="p-card">
-              <div class="p-net-row"><span class="p-net-text"><b>系统代理</b><small>开机自动接管系统代理</small></span><button class="switch" :class="{on:running,pending:busy}" @click="toggle"><i></i></button></div>
-              <div class="p-net-row last"><span class="p-net-text"><b>TUN 模式</b><small>虚拟网卡 · 全局接管流量</small></span><button class="switch" :class="{on:tun,pending:busy}" @click="toggleTun"><i></i></button></div>
-              <p v-if="toggleError" class="toggle-error">{{ toggleError }}</p>
-            </div>
-            <div class="p-card p-mode-card">
-              <div class="p-card-head"><h2>代理模式</h2></div>
-              <div class="p-mode-seg">
-                <button v-for="m in modeTiles" :key="m[0]" :class="{active:mode===m[0]}" @click="setMode(m[0])">{{ m[1] }}</button>
-              </div>
-            </div>
-          <div class="p-card">
-            <div class="p-card-head"><span class="p-head-icon"><Icon name="kernel"/></span><h2>内核</h2><span class="p-head-spacer"></span><span class="p-pill" :class="coreRunning?'green':'grey'">● {{ coreRunning ? '运行中' : '未运行' }}</span></div>
-            <div class="p-kernel-name">Mihomo <i>Meta</i></div>
-            <div class="p-kernel-ver">{{ version }}　{{ coreRunning ? '正常运行' : '未运行' }}</div>
-            <div class="p-kv"><span>状态</span><b class="green-text">{{ coreRunning ? '● 正常运行' : '● 未运行' }}</b></div>
-            <div class="p-kv"><span>运行时长</span><b>{{ coreUptime }}</b></div>
-            <div class="p-kv"><span>规则数量</span><span class="p-mem-bar"><i :style="{width: Math.min(100,(rulesInfo?.total||0)/3) + '%'}"></i></span><b>{{ rulesInfo?.total || 0 }}</b></div>
-            <div class="p-kv"><span>配置文件</span><button class="p-config-link" title="点开修改，保存后热更新" @click="openKernelConfig"><Icon name="file"/> config.yaml <Icon name="chevRight"/></button></div>
-          </div>
-          </div>
-        </div>
-      </section>
+<HomePage v-if="page==='home'" v-model:auto-menu-open="autoMenuOpen" :running="running" :switching="switching" :core-uptime="coreUptime" :busy="busy" :test-current-node="testCurrentNode" :tun="tun" :flag-text="flagText" :current-node="currentNode" :display-node="displayNode" :clean-node-name="cleanNodeName" :testing="testing" :delay-class="delayClass" :delay-ms="delayMs" :node-detail="nodeDetail" :node-types="nodeTypes" :auto-select-nodes="autoSelectNodes" :pick-auto-node="pickAutoNode" :node-label="nodeLabel" :delays="delays" :home-fastest-nodes="homeFastestNodes" :ip-loading="ipLoading" :load-ip-info="loadIpInfo" :copy-text="copyText" :ip-info="ipInfo" :ip-error="ipError" :ip-place-cn="ipPlaceCn" :toggle="toggle" :toggle-tun="toggleTun" :toggle-error="toggleError" :mode-tiles="modeTiles" :mode="mode" :set-mode="setMode" :core-running="coreRunning" :version="version" :rules-info="rulesInfo" :open-kernel-config="openKernelConfig"/>
 
 <div class="card" v-if="false">
           <div class="card-head"><span class="icon-box green"><Icon name="wifi"/></span><h2>Wi-Fi 硬件</h2>
@@ -137,198 +57,15 @@
             <small v-else>没读到有线网卡信息，点刷新再看。</small>
           </div>
         </div>
-            <!-- 代理照 Clash proxies：页头模式按钮组，分组一行头（组名/当前节点/延迟测试/折叠）+ 节点小卡网格；只显示订阅分组 -->
-      <section v-if="page==='proxy'">
-        <div class="p-card" style="margin-bottom:8px">
-          <div class="p-card-head"><span class="p-head-icon"><Icon name="code"/></span><h2>节点协议</h2><span class="p-head-spacer"></span><span class="p-proto-count">订阅 {{ subProtocolKinds }} 种 · 支持 {{ protocols.length }} 种</span></div>
-          <div class="p-proto-note">订阅决定协议，内核按它跟节点服务器说话；高亮=当前节点，数字=订阅节点数。</div>
-          <div class="p-protos">
-            <button v-for="pr in protocols" :key="pr.type" :class="{active:currentProtocol===pr.type, absent:!subProtocolCounts[pr.type]}" :title="'点击复制 ' + pr.label + ' 配置模板'" @click="copyProtocol(pr)">{{ pr.label }}<span v-if="currentProtocol===pr.type" class="p-proto-now">当前</span><span class="p-proto-num">{{ subProtocolCounts[pr.type] ? subProtocolCounts[pr.type] + ' 个' : '订阅无' }}</span></button>
-          </div>
-          <div class="p-proto-foot"><template v-if="copiedProto"><Icon name="check"/> 已复制 {{ copiedProto }} 配置模板</template><template v-else>点击协议复制配置模板</template></div>
-        </div>
-        <div class="search-row"><input v-model="nodeSearch" placeholder="过滤搜索（支持 delay<300）"><span class="hint">延迟低在前</span><span class="hint">{{ pageHidden.visible }} 个可用节点</span><span v-if="pageHidden.hidden" class="hint hidden-hint">{{ hiddenSummary(pageHidden) }}</span></div>
-        <p v-if="!proxyGroups.length" class="hint">还没有订阅节点，先去订阅页导入。</p>
-        <p v-else-if="pageHidden.allHidden" class="hidden-reason">{{ allHiddenReason(pageHidden) }}</p>
-        <p v-else-if="nodeSearch.trim() && !pageHidden.total" class="hint">没有符合搜索的节点，清空搜索再看。</p>
-        <div v-for="g in proxyGroups" :key="g.name" class="group">
-          <div class="group-head" @click="collapsed[g.name]=!collapsed[g.name]">
-            <b><span class="grp-chev" :class="{open:!collapsed[g.name]}"><Icon name="chevRight"/></span> {{ g.name }}</b>
-            <span class="hint">{{ usableCount(g) }} 个可用</span><span v-if="groupHidden(g).hidden" class="hint hidden-hint">{{ hiddenSummary(groupHidden(g)) }}</span><span class="group-now" :title="displayNode(g.now)">{{ nodeLabel(g.now) }}{{ delays[g.now] ? ' · ' + delays[g.now] + 'ms' : '' }}</span>
-            <button :disabled="testing.size>0" @click.stop="testDelay(g.name)">{{ testing.size ? 'test…' : '延迟测试' }}</button>
-          </div>
-          <p v-if="!collapsed[g.name] && groupHidden(g).allHidden" class="hidden-reason">{{ allHiddenReason(groupHidden(g)) }}</p>
-          <div v-if="!collapsed[g.name]" class="nodes">
-            <button v-for="n in visibleNodes(g)" :key="n" class="node" :class="{active:isActiveNode(g,n)}" @click="select(g.name,n)">
-              <span class="node-main"><span class="node-name" :title="displayNode(n)">{{ nodeLabel(n) }}</span><span class="node-type">{{ nodeTypes[n] || '' }}</span></span>
-              <span v-if="testing.has(n)" class="delay testing">test…</span>
-              <span v-else class="delay" :class="effDelay(n) ? delayClass(effDelay(n)) : 'untested'">{{ effDelay(n) ? effDelay(n)+"ms" : "未测" }}</span>
-            </button>
-          </div>
-        </div>
-      </section>
+<NodesPage v-if="page==='proxy'" v-model:node-search="nodeSearch" :protocols="protocols" :sub-protocol-kinds="subProtocolKinds" :sub-protocol-counts="subProtocolCounts" :current-protocol="currentProtocol" :copy-protocol="copyProtocol" :copied-proto="copiedProto" :page-hidden="pageHidden" :proxy-groups="proxyGroups" :collapsed="collapsed" :usable-count="usableCount" :group-hidden="groupHidden" :display-node="displayNode" :node-label="nodeLabel" :delays="delays" :testing="testing" :test-delay="testDelay" :visible-nodes="visibleNodes" :is-active-node="isActiveNode" :select="select" :node-types="nodeTypes" :eff-delay="effDelay" :delay-class="delayClass"/>
 
-      <!-- 订阅：1:1 照 Clash profiles.tsx + profile-item/profile-box（导入行高36、卡网格gap8、卡padding 8px 16px圆角8、标题18/600行高26、选中左侧3px主色条+标题主色、右上刷新图标、两行26px信息+底部进度条） -->
-      <section v-if="page==='sub'">
-        <div class="import-row">
-          <div class="url-box">
-            <input v-model="subUrl" placeholder="订阅链接" @keydown.enter="importSub">
-            <button v-if="!subUrl" class="url-icon" title="粘贴" @click="pasteSub"><Icon name="paste"/></button>
-            <button v-else class="url-icon" title="清空" @click="subUrl=''"><Icon name="x"/></button>
-          </div>
-          <button class="contained import-btn" :disabled="busy || !subUrl" @click="importSub">导入</button>
-          <button class="contained import-btn" :disabled="busy" @click="showName=!showName">新建</button>
-        </div>
-        <div v-if="showName" class="import-row name-row">
-          <input v-model="subName" placeholder="名字（可不填，填了再点导入）">
-        </div>
-        <div class="p-sub-traffic-card" aria-label="下载流量">
-          <div class="p-sub-traffic-head"><span>下载流量</span><b>今日 {{ todayDownText }}</b></div>
-          <div class="p-sub-traffic-stats">
-            <div><span>今日下载</span><b class="hl-today">{{ todayDownText }}</b></div>
-            <div><span>昨日下载</span><b class="hl-yesterday">{{ yesterdayDownText }}</b></div>
-            <div><span>本小时</span><b class="hl-hour">{{ hourDownText }}</b></div>
-            <div><span>内核累计</span><b class="hl-total">{{ downTotalText }}</b></div>
-          </div>
-          <div class="p-wave"><svg class="p-traffic-svg" viewBox="0 0 600 90" preserveAspectRatio="none" aria-hidden="true"><line class="p-wave-grid" x1="0" y1="6" x2="600" y2="6"/><line class="p-wave-grid" x1="0" y1="46" x2="600" y2="46"/><line class="p-wave-grid" x1="0" y1="86" x2="600" y2="86"/><polygon class="p-down-area" :points="downAreaPoints"/><polyline class="p-down-line" :points="downLinePoints"/></svg><span class="p-wave-scale top">{{ downPeakMBs }} MB/s</span><span class="p-wave-scale mid">{{ downHalfMBs }} MB/s</span><span class="p-wave-scale bot">0</span><span class="p-wave-now" :class="downSpeedClass">↓ {{ downMBs }} MB/s</span></div>
-          <div class="p-traffic-foot"><span>当前下载速度 <b class="hl-speed" :class="downSpeedClass">{{ downMBs }} MB/s</b></span><span>峰值 <b class="hl-peak">{{ downPeakMBs }} MB/s</b></span></div>
-          <div class="p-sub-traffic-log" :title="trafficLogPath"><span>traffic.log {{ trafficLogSizeText || '0.00 MB' }} · {{ trafficLogTimeText }}</span><button class="open-log-btn" @click="openTrafficLog">打开日志</button></div>
-          <div class="p-sub-traffic-time">{{ nowText }}</div>
-        </div>
-        <div class="sub-grid">
-          <div class="sub-card" :class="{selected:s.id===currentSubId}" v-for="(s,idx) in subs" :key="s.id" draggable="true" @dragstart="dragIdx=idx" @dragover.prevent @drop="dropSub(idx)" @click="s.id!==currentSubId && subAction('switch-sub', s.id)" @contextmenu.prevent.stop="openSubMenu($event, s)">
-            <div class="sub-head">
-              <span class="drag" title="拖动排序"><Icon name="drag"/></span>
-              <h2 :title="s.name">{{ s.name }}</h2>
-              <button class="sub-refresh" :disabled="busy" title="刷新" @click.stop="subAction('refresh-sub', s.id)"><svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
-            </div>
-            <div class="sub-line"><span>{{ s.count }} 个节点</span><span class="sub-types" v-if="s.types">{{ fmtTypes(s.types) }}</span></div>
-            <div class="sub-data">
-              <div class="sub-data-row"><span>来自：</span><span class="sub-url" :title="subUrls[s.id] || ''">{{ subUrls[s.id] || 0 }}</span></div>
-              <div class="sub-data-row"><span>更新时间：</span><span>{{ s.updated || 0 }}</span></div>
-              <div class="sub-data-row"><span>已使用/总量：</span><span>{{ fmtGB(s.used) }}/{{ fmtGB(s.total) }}</span></div>
-              <div class="sub-data-row"><span>到期时间：</span><span>{{ fmtExpire(s.expire) || 0 }}</span></div>
-            </div>
-            <div class="progress sub-progress" :style="{opacity:s.total?1:0}"><i :style="{width: pct(s) + '%'}"></i></div>
-          </div>
-        </div>
-        <p class="hint" v-if="!subs.length">还没有订阅，粘贴链接导入。</p>
-        <div v-if="subMenu" class="ctx-mask" @click="subMenu=null" @contextmenu.prevent="subMenu=null">
-          <div class="ctx-menu" :style="{left:subMenu.x+'px',top:subMenu.y+'px'}" @click.stop>
-            <button v-if="subMenu.s.id!==currentSubId" @click="ctxAction('switch-sub')">切换到此订阅</button>
-            <button @click="ctxAction('refresh-sub')">更新订阅</button>
-            <button @click="ctxRename">修改名称</button>
-            <button @click="ctxNodes">查看节点</button>
-            <button @click="ctxEditProfile">编辑配置文件</button>
-            <button @click="ctxCopyUrl">复制订阅链接</button>
-            <div class="ctx-sep"></div>
-            <button class="ctx-danger" @click="ctxAction('delete-sub')">删除订阅</button>
-          </div>
-        </div>
-        <div v-if="renameSub" class="modal-mask"><div class="rename-box">
-          <b>修改订阅名称</b>
-          <input v-model="renameText" @keydown.enter="saveRename">
-          <div class="rename-foot"><button @click="renameSub=null">取消</button><button class="contained" :disabled="!renameText.trim()" @click="saveRename">保存</button></div>
-        </div></div>
-      </section>
+<SubscriptionsPage v-if="page==='sub'" v-model:sub-url="subUrl" v-model:sub-name="subName" v-model:show-name="showName" v-model:drag-idx="dragIdx" v-model:sub-menu="subMenu" v-model:rename-sub="renameSub" v-model:rename-text="renameText" :busy="busy" :paste-sub="pasteSub" :import-sub="importSub" :today-down-text="todayDownText" :yesterday-down-text="yesterdayDownText" :hour-down-text="hourDownText" :down-total-text="downTotalText" :down-area-points="downAreaPoints" :down-line-points="downLinePoints" :down-peak-m-bs="downPeakMBs" :down-half-m-bs="downHalfMBs" :down-speed-class="downSpeedClass" :down-m-bs="downMBs" :traffic-log-path="trafficLogPath" :traffic-log-size-text="trafficLogSizeText" :traffic-log-time-text="trafficLogTimeText" :open-traffic-log="openTrafficLog" :now-text="nowText" :subs="subs" :current-sub-id="currentSubId" :drop-sub="dropSub" :sub-action="subAction" :open-sub-menu="openSubMenu" :fmt-types="fmtTypes" :sub-urls="subUrls" :fmt-g-b="fmtGB" :fmt-expire="fmtExpire" :pct="pct" :ctx-action="ctxAction" :ctx-rename="ctxRename" :ctx-nodes="ctxNodes" :ctx-edit-profile="ctxEditProfile" :ctx-copy-url="ctxCopyUrl" :save-rename="saveRename"/>
 
-      <!-- 设置：照 Clash settings 两列网格，左系统/Clash、右基础/高级，分组标题+行式设置项 -->
-      <section v-if="page==='settings'" class="grid">
-        <div>
-          <div class="card setting-box">
-            <h3>系统设置</h3>
-            <div class="setting-row"><span>系统代理</span><button class="switch" :class="{on:running,pending:busy}" @click="toggle"><i></i></button></div>
-            <div class="setting-row"><span>TUN 模式</span><button class="switch" :class="{on:tun,pending:busy}" @click="toggleTun"><i></i></button></div>
-            <p v-if="toggleError" class="toggle-error">{{ toggleError }}</p>
-            <div class="setting-row"><span>开机自启</span><button class="switch" :class="{on:autostart}" @click="autostart=!autostart; saveSettings()"><i></i></button></div>
-            <div class="setting-row"><span>终端注入</span><b>{{ running ? '已注入（新开终端走规则）' : '未注入' }}</b></div>
-          </div>
-          <div class="card setting-box">
-            <h3>代理设置</h3>
-            <div class="setting-row"><span>代理模式</span>
-              <div class="btn-group small">
-                <button v-for="m in modeList" :key="m[0]" :class="{contained:mode===m[0]}" @click="setMode(m[0])">{{ m[1] }}</button>
-              </div></div>
-            <div class="setting-row"><span>端口</span>
-              <span class="port-edit"><input type="number" v-model.number="port"><button @click="saveSettings">保存</button></span></div>
-            <div class="setting-row clickable" @click="call('geo-update')"><span>更新 GeoData</span><span class="chev"><Icon name="chevRight"/></span></div>
-            <div v-if="forcedApps.length" class="setting-row"><span>强制代理应用</span><b>{{ forcedApps.map(x=>x.process).filter((v,i,a)=>a.indexOf(v)===i).join('、') }}</b></div>
-            <div class="setting-row"><span>DNS 覆写</span><span class="port-edit"><input v-model="dnsOverride" placeholder="https://223.5.5.5/dns-query" style="width:220px"><button @click="saveDns">保存</button></span></div>
-            <div class="setting-row"><span>IPv6</span><button class="switch" :class="{on:ipv6}" @click="ipv6=!ipv6; saveDns()"><i></i></button></div>
-            <div class="setting-row"><span>日志等级</span><select v-model="logLevel" @change="saveLogLevel"><option value="debug">debug</option><option value="info">info</option><option value="warning">warning</option><option value="error">error</option></select></div>
-            <div class="setting-row clickable" @click="call('open-log-dir')"><span>打开日志目录</span><span class="chev"><Icon name="chevRight"/></span></div>
-          </div>
-        </div>
-        <div>
-          <div class="card setting-box">
-            <h3>内核 / 技术栈</h3>
-            <div class="setting-row"><span>软件版本</span><b>v{{ appVersion }}</b></div>
-            <div class="setting-row"><span>检查更新</span><span><button :disabled="updateChecking" @click="checkUpdate">{{ updateChecking ? '检查中…' : '检查更新' }}</button><button v-if="updateUrl" @click="openUpdateDownload">打开下载</button></span></div>
-            <div v-if="updateMsg" class="setting-row"><span></span><span>{{ updateMsg }}</span></div>
-            <div class="setting-row"><span>代理内核</span><b>mihomo {{ version }}</b></div>
-            <div class="setting-row"><span>界面</span><b>Tauri 2 + Rust + Vue 3 + Vite 6</b></div>
-            <div class="setting-row"><span>打包</span><b>Tauri CLI（V2）</b></div>
-            <div class="setting-row"><span>配置解析</span><b>yaml</b></div>
-            <div class="setting-row"><span>规则/DNS</span><b>fake-ip · 国内 DoH · GeoIP/GeoSite</b></div>
-            <div class="setting-row clickable" @click="openKernelConfig"><span>内核配置文件 config.yaml</span><span class="chev">点开修改 <Icon name="chevRight"/></span></div>
-          </div>
-          <div class="p-card">
-            <div class="p-card-head"><span class="p-head-icon"><Icon name="mode"/></span><h2>端口监听</h2><span class="p-head-spacer"></span><button class="p-link" @click="copyPort">全部复制</button></div>
-            <div class="p-port-row"><span><i class="dot-blue"></i>混合端口 Mixed</span><b>{{ port }}<button class="p-copy" title="复制" @click="copyText(String(port))"><Icon name="copy"/></button></b></div>
-            <div class="p-port-row"><span><i class="dot-purple"></i>HTTP</span><b>{{ port }}<button class="p-copy" title="复制" @click="copyText(String(port))"><Icon name="copy"/></button></b></div>
-            <div class="p-port-row"><span><i class="dot-green"></i>SOCKS5</span><b>{{ port }}<button class="p-copy" title="复制" @click="copyText(String(port))"><Icon name="copy"/></button></b></div>
-            <div class="p-port-row"><span><i class="dot-orange"></i>TUN 网卡</span><b>{{ tun ? '已开启' : '未开启' }}</b></div>
-            <div class="p-port-foot"><span>监听地址　{{ allowLan ? '0.0.0.0' : '127.0.0.1' }}</span><i>{{ allowLan ? '局域网' : '仅本机' }}</i></div>
-          </div>
-        </div>
-      </section>
+<SettingsPage v-if="page==='settings'" v-model:autostart="autostart" v-model:port="port" v-model:dns-override="dnsOverride" v-model:ipv6="ipv6" v-model:log-level="logLevel" :running="running" :busy="busy" :toggle="toggle" :tun="tun" :toggle-tun="toggleTun" :toggle-error="toggleError" :save-settings="saveSettings" :mode-list="modeList" :mode="mode" :set-mode="setMode" :call="call" :forced-apps="forcedApps" :save-dns="saveDns" :save-log-level="saveLogLevel" :app-version="appVersion" :update-checking="updateChecking" :check-update="checkUpdate" :update-url="updateUrl" :open-update-download="openUpdateDownload" :update-msg="updateMsg" :version="version" :open-kernel-config="openKernelConfig" :copy-port="copyPort" :copy-text="copyText" :allow-lan="allowLan"/>
 
-      <!-- 规则照 Clash rules 页：搜索行 + 全量列表（行号/类型/内容/目标/来源），每条可删 -->
-      <section v-if="page==='rules'">
-        <div class="search-row">
-          <input v-model="ruleSearch" placeholder="搜索规则">
-          <label class="chk"><input type="checkbox" v-model="ruleRegex">正则</label>
-          <label class="chk"><input type="checkbox" v-model="ruleCase">区分大小写</label>
-          <span class="hint">共 {{ rulesInfo?.total || 0 }} 条（订阅自带 {{ rulesInfo?.subscription || 0 }} 条，本软件内置/强制 {{ (rulesInfo?.total || 0) - (rulesInfo?.subscription || 0) }} 条）· 显示 {{ filteredRules.length }} 条</span>
-        </div>
-        <div class="kv" style="margin:4px 10px"><span>走代理 / 直连 / 拒绝</span><b>{{ rulesInfo?.byTarget?.PROXY || 0 }} / {{ rulesInfo?.byTarget?.DIRECT || 0 }} / {{ rulesInfo?.byTarget?.REJECT || 0 }}</b></div>
-        <div class="rule-list">
-          <div v-for="r in filteredRules" :key="r.index + r.rule" class="rule-row">
-            <span class="rule-no">{{ r.index }}</span>
-            <span class="rule-type">{{ r.type }}</span>
-            <span class="rule-payload" :title="r.rule">{{ r.payload || r.rule }}</span>
-            <span class="chip" :class="r.target==='PROXY'?'yes':r.target==='DIRECT'?'pending':'no'">{{ r.target }}</span>
-            <span class="rule-src">{{ r.source }}</span>
-            
-          </div>
-          <small v-if="!filteredRules.length" class="hint">没有匹配的规则。</small>
-        </div>
-      </section>
+<RulesPage v-if="page==='rules'" v-model:rule-search="ruleSearch" v-model:rule-regex="ruleRegex" v-model:rule-case="ruleCase" v-model:new-rule="newRule" :rules-info="rulesInfo" :filtered-rules="filteredRules" :add-rule="addRule" :del-rule="delRule" :restore-rules="restoreRules"/>
 
-      <!-- 日志照 Clash logs 页：等级下拉（全部/debug/info/警告/错误）+ 搜索框（正则/区分大小写）+ 暂停/排序/清空 -->
-      <section v-if="page==='logs'">
-        <div class="search-row">
-          <select v-model="logFilter" class="log-level-select">
-            <option value="all">全部</option><option value="debug">debug</option><option value="info">info</option>
-            <option value="warning">警告</option><option value="error">错误</option>
-          </select>
-          <input v-model="logSearch" placeholder="搜索日志">
-          <label class="chk"><input type="checkbox" v-model="logRegex">正则</label>
-          <label class="chk"><input type="checkbox" v-model="logCase">区分大小写</label>
-          <button @click="logPaused=!logPaused">{{ logPaused ? '继续' : '暂停' }}</button>
-          <button @click="logDesc=!logDesc">{{ logDesc ? '最新在上' : '最旧在上' }}</button>
-          <button @click="clearLogs">清空</button>
-          <button @click="loadLogs">刷新</button>
-        </div>
-        <div class="kv" style="margin:4px 10px"><span>V2 core.log（内核全级别：debug/info/警告/错误）</span><b>{{ paths?.dataDir || '~/Library/Application Support/VueClashMimoV2' }}/logs/core.log</b></div>
-        <div class="kv" style="margin:4px 10px"><span>V2 error.log（只记错误，找错误看这个）</span><b>{{ paths?.errorLog || '~/Library/Application Support/VueClashMimoV2/logs/error.log' }}</b></div>
-        <div class="kv" style="margin:4px 10px"><span>V2 traffic.log（流量，每小时整点追加上一小时）</span><b>{{ trafficLogPath }}</b></div>
-        <div class="kv" style="margin:4px 10px"><span>错误 / 警告 / info / debug</span><b>{{ logCounts.error||0 }} / {{ logCounts.warning||0 }} / {{ logCounts.info||0 }} / {{ logCounts.debug||0 }} · 显示 {{ filteredLogs.length }} 条</b></div>
-        <div class="log-box">
-          <div v-for="(l,i) in filteredLogs" :key="i" class="log-line" :class="l.level"><span class="log-lv">{{ l.level }}</span>{{ l.line }}</div>
-          <small v-if="!filteredLogs.length">没有匹配的日志。</small>
-        </div>
-      </section>
+<LogsPage v-if="page==='logs'" v-model:log-filter="logFilter" v-model:log-search="logSearch" v-model:log-regex="logRegex" v-model:log-case="logCase" v-model:log-paused="logPaused" v-model:log-desc="logDesc" :clear-logs="clearLogs" :load-logs="loadLogs" :paths="paths" :traffic-log-path="trafficLogPath" :log-counts="logCounts" :filtered-logs="filteredLogs"/>
 
     </div>
         <div v-if="editor" class="modal-mask" @click.self="closeEditor(true)"><div class="editor" :class="{max:editorMax}"><div class="editor-head"><b>{{ editorTitle }}</b><span>{{ editorHint }}</span></div><div class="code-wrap"><pre class="line-nos">{{ editorText.split('\n').map((_,i)=>i+1).join('\n') }}</pre><pre class="code-hl" v-html="editor==='traffic-log'?highlightLog(editorText):highlight(editorText)"></pre><textarea v-model="editorText" spellcheck="false" @scroll="syncEditorScroll"></textarea></div><div class="editor-foot"><span><button @click="pasteEditor">粘贴</button><button @click="formatEditor">格式化</button><button v-if="editor==='traffic-log'" @click="openTrafficLog">刷新</button><button @click="editorMax=!editorMax">最大化</button></span><span><button @click="closeEditor(true)">取消</button><button class="contained" @click="saveEditor">保存</button></span></div></div></div>
@@ -337,8 +74,16 @@
 </div>
 </template>
 <script setup>
-import { ref, computed, onMounted, onUnmounted, h, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import catIcon from './cat.png'
+import Icon from './components/Icon.vue'
+import ConfirmDialog from './components/ConfirmDialog.vue'
+import HomePage from './components/HomePage.vue'
+import NodesPage from './components/NodesPage.vue'
+import SubscriptionsPage from './components/SubscriptionsPage.vue'
+import RulesPage from './components/RulesPage.vue'
+import LogsPage from './components/LogsPage.vue'
+import SettingsPage from './components/SettingsPage.vue'
 import { APP_VERSION, checkForUpdate } from './update-check.js'
 import { isTimeoutHidden, isSlowHidden, hiddenStats, hiddenSummary, allHiddenReason, mergeDelayResults, nextTimeoutCounts, testedFromResults } from './node-visibility.js'
 const appVersion = APP_VERSION
@@ -352,44 +97,14 @@ async function checkUpdate() {
 }
 function openUpdateDownload() { if (updateUrl.value) window.open(updateUrl.value, '_blank') }
 
-// 全站小图标统一内联 SVG：24 viewBox、stroke currentColor、线宽 1.8、圆头圆角；尺寸/颜色由 CSS 控制，hover 不变白。品牌 logo 仍用 cat.png（用户批准的 猫图标，桌面图标同图），不在此列。
-const ICON_PATHS = {
-  home: '<path d="M4 11.2 12 4l8 7.2"/><path d="M6.2 9.6V20h11.6V9.6"/><path d="M9.8 20v-5h4.4v5"/>',
-  nodes: '<circle cx="6" cy="6" r="2.6"/><circle cx="18" cy="7" r="2.6"/><circle cx="12" cy="18" r="2.6"/><path d="M8.3 7.2 15.5 7M7.3 8.4l3.2 7M16.7 9.3l-3.2 6.2"/>',
-  sub: '<path d="m12 3.5 8.5 4.7L12 12.9 3.5 8.2z"/><path d="m4.3 12.8 7.7 4.2 7.7-4.2"/><path d="m4.3 16.8 7.7 4.2 7.7-4.2"/>',
-  rules: '<circle cx="6" cy="5" r="2.4"/><circle cx="6" cy="19" r="2.4"/><circle cx="18" cy="8" r="2.4"/><path d="M6 7.4v9.2M18 10.4c0 4.5-6.5 3.8-9.5 6"/>',
-  logs: '<path d="M7 3.5h7L19 8v12.5H7z"/><path d="M14 3.5V8h5"/><path d="M9.8 12.5h4.6M9.8 16h4.6"/>',
-  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5h0a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v0a1.7 1.7 0 0 0 1.5 1h.2a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.4 1z"/>',
-  globe: '<circle cx="12" cy="12" r="8.6"/><path d="M3.4 12h17.2M12 3.4c2.5 2.4 3.7 5.3 3.7 8.6s-1.2 6.2-3.7 8.6c-2.5-2.4-3.7-5.3-3.7-8.6S9.5 5.8 12 3.4z"/>',
-  router: '<rect x="3.5" y="13.5" width="17" height="6.5" rx="2"/><path d="M7 13.5V8M17 13.5V8"/><circle cx="7.2" cy="16.8" r="1" fill="currentColor" stroke="none"/><path d="M11 16.8h6"/>',
-  mode: '<circle cx="6" cy="18" r="2.4"/><circle cx="18" cy="6" r="2.4"/><path d="M8 16.6C12 14 12 10 15.8 7.6"/><path d="M15.5 3.8 18.2 6l-2.9 1.6"/>',
-  kernel: '<rect x="7" y="7" width="10" height="10" rx="2"/><rect x="10.2" y="10.2" width="3.6" height="3.6" rx="1"/><path d="M10 7V4M14 7V4M10 20v-3M14 20v-3M7 10H4M7 14H4M20 10h-3M20 14h-3"/>',
-  download: '<path d="M12 4v10.5M7.5 10.5 12 15l4.5-4.5"/><path d="M4.5 19.5h15"/>',
-  code: '<path d="M8.5 6 4.5 12l4 6M15.5 6l4 6-4 6"/>',
-  wifi: '<path d="M3.5 10a13 13 0 0 1 17 0"/><path d="M6.5 13.5a8.5 8.5 0 0 1 11 0"/><path d="M9.6 16.8a4.2 4.2 0 0 1 4.8 0"/><circle cx="12" cy="19.6" r="1.1" fill="currentColor" stroke="none"/>',
-  ethernet: '<rect x="4" y="4.5" width="16" height="6" rx="2"/><rect x="4" y="13.5" width="16" height="6" rx="2"/><circle cx="7.5" cy="7.5" r="1" fill="currentColor" stroke="none"/><circle cx="7.5" cy="16.5" r="1" fill="currentColor" stroke="none"/><path d="M11 7.5h6M11 16.5h6"/>',
-  gauge: '<path d="M4.5 18a9 9 0 1 1 15 0"/><path d="M12 15.5 15.8 9"/><circle cx="12" cy="15.8" r="1.2" fill="currentColor" stroke="none"/>',
-  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
-  paste: '<rect x="5.5" y="4.5" width="13" height="17" rx="2"/><rect x="9" y="2.8" width="6" height="3.6" rx="1.2"/><path d="M9 12h6M9 15.8h4"/>',
-  x: '<path d="M6 6l12 12M18 6 6 18"/>',
-  plus: '<path d="M12 5v14M5 12h14"/>',
-  layers: '<path d="m12 3.5 8.5 4.7L12 12.9 3.5 8.2z"/><path d="m4.3 12.8 7.7 4.2 7.7-4.2"/><path d="m4.3 16.8 7.7 4.2 7.7-4.2"/>',
-  terminal: '<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="m7 9.5 3 2.7-3 2.7M12.5 15.2H17"/>',
-  sysProxy: '<rect x="2.6" y="3.8" width="14.6" height="11.4" rx="1.8"/><path d="M6.6 20h6.6M9.9 15.2V20"/><path d="M5.8 9.5h5.4M9.2 7l2.5 2.5-2.5 2.5"/><circle cx="17.9" cy="16.9" r="3.7"/><path d="M14.2 16.9h7.4M17.9 13.2c1.2 1.1 1.8 2.3 1.8 3.7s-.6 2.6-1.8 3.7c-1.2-1.1-1.8-2.3-1.8-3.7s.6-2.6 1.8-3.7z"/>',
-  nic: '<path d="M3.6 3.6v16.8"/><rect x="3.6" y="5.8" width="17.6" height="10.6" rx="1.4"/><rect x="6.6" y="8.6" width="5.2" height="5.2" rx="1"/><rect x="15.2" y="7.9" width="4.4" height="5.8" rx=".8"/><path d="M16.7 7.9v2.2M18.3 7.9v2.2"/><path d="M7 16.4v3M10.2 16.4v3M13.4 16.4v3M16.6 16.4v2.4"/>',
-  file: '<path d="M7 3.5h7L19 8v12.5H7z"/><path d="M14 3.5V8h5"/>',
-  chevDown: '<path d="m6 9.5 6 6 6-6"/>',
-  chevRight: '<path d="m9.5 6 6 6-6 6"/>',
-  check: '<path d="m4.5 12.5 5 5 10-11"/>',
-  drag: '<circle cx="9" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.15" fill="currentColor" stroke="none"/>',
-}
-const Icon = { props: { name: { type: String, required: true } }, render() { return h('svg', { class: 'ui-icon', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', innerHTML: ICON_PATHS[this.name] || '' }) } }
+// 小图标组件与 ICON_PATHS 已拆到 components/Icon.vue（原样搬移）；六页模板拆到 components/*Page.vue，状态与逻辑仍在本文件
 const menus = [{id:'home',name:'首页',icon:'home'},{id:'proxy',name:'节点',icon:'nodes'},{id:'sub',name:'订阅',icon:'sub'},{id:'rules',name:'规则',icon:'rules'},{id:'logs',name:'日志',icon:'logs'},{id:'settings',name:'设置',icon:'settings'}]
 const modeTiles = [['rule','规则'],['global','全局'],['direct','直连']]
 const modeList = [['rule','规则'],['global','全局'],['direct','直连']]
 const subUrls = ref({})
 const page = ref('home'), running = ref(false), coreRunning = ref(false), coreStartedAt = ref(0), nowTick = ref(Date.now()), busy = ref(false), switching = ref(false), closingWindow = ref(false)
-const msg = ref(''), err = ref(''), toggleError = ref('') // 开关失败专用可见提示：显示在系统代理/TUN 开关下方，成功或再点即清
+const msg = ref(''), err = ref(''), toggleError = ref(''), confirmBox = ref(null)
+const askConfirm = text => new Promise(resolve => { confirmBox.value = { text, resolve } }) // Tauri WKWebView 的 window.confirm 不弹框直接返回 false，系统代理接管确认必须用应用内弹框（TUN 不弹框直接开关） // 开关失败专用可见提示：显示在系统代理/TUN 开关下方，成功或再点即清
 // 红色错误提示框已删除：所有 err 只写 error.log（后端 pushLog level=error 追加），界面不显示、不闪
 let lastErrLogged='', lastErrLoggedAt=0
 function logErr(v){ const m=String(v||'').trim(); if(!m||(m===lastErrLogged&&Date.now()-lastErrLoggedAt<60000))return; lastErrLogged=m; lastErrLoggedAt=Date.now(); try{ apiInvoke('client-error', m).catch(()=>{}) }catch{} }
@@ -412,11 +127,11 @@ function recordDelayResults(d) { testedNodes.value = testedFromResults(testedNod
 const wifi = ref(null), ethernet = ref([])
 const eth = computed(() => ethernet.value[0] || null)
 const port = ref(45617), autostart = ref(false), tun = ref(false), version = ref(''), delayMs = ref(0), forcedApps = ref([])
-const ipInfo = ref(null), ipInfoAt = ref(''), ipLoading = ref(false), copiedProto = ref('')
+const ipInfo = ref(null), ipInfoAt = ref(''), ipLoading = ref(false), ipError = ref(''), copiedProto = ref('')
 // 代理 IP 只显示 IPv4（强制 IPv4 查询，不要 IPv6）+ 英文城市国家 + 中文翻译 + 服务商（不显示时区/本地IP）
 const PLACE_CN = {'Los Angeles':'洛杉矶','San Jose':'圣何塞','San Francisco':'旧金山','Seattle':'西雅图','New York':'纽约','Chicago':'芝加哥','Dallas':'达拉斯','Phoenix':'凤凰城','Denver':'丹佛','Miami':'迈阿密','Atlanta':'亚特兰大','Houston':'休斯敦','Portland':'波特兰','Las Vegas':'拉斯维加斯','Salt Lake City':'盐湖城','Kansas City':'堪萨斯城','Ashburn':'阿什本','Toronto':'多伦多','Vancouver':'温哥华','London':'伦敦','Frankfurt':'法兰克福','Amsterdam':'阿姆斯特丹','Paris':'巴黎','Tokyo':'东京','Osaka':'大阪','Singapore':'新加坡','Hong Kong':'香港','Taipei':'台北','Seoul':'首尔','Sydney':'悉尼','Mumbai':'孟买','Bangkok':'曼谷','Kuala Lumpur':'吉隆坡','Jakarta':'雅加达','Manila':'马尼拉','Hanoi':'河内','Ho Chi Minh City':'胡志明市','United States':'美国','Canada':'加拿大','United Kingdom':'英国','Germany':'德国','Netherlands':'荷兰','France':'法国','Japan':'日本','South Korea':'韩国','Korea':'韩国','Australia':'澳大利亚','India':'印度','Thailand':'泰国','Malaysia':'马来西亚','Indonesia':'印度尼西亚','Philippines':'菲律宾','Vietnam':'越南','Taiwan':'台湾','China':'中国'}
 const ipPlaceCn = computed(() => [PLACE_CN[ipInfo.value?.city], PLACE_CN[ipInfo.value?.country]].filter(Boolean).join('，'))
-let ipSeq = 0, lastNodeForIp = '', lastIpQueriedNode = '', nodeTypes = ref({}), rulesInfo = ref(null), newRule = ref(''), logList = ref([]), logCounts = ref({}), logFilter = ref('all'), logLevel = ref('warning')
+let ipSeq = 0, lastNodeForIp = '', lastIpQueriedNode = '', ipRetryAt = 0, nodeTypes = ref({}), rulesInfo = ref(null), newRule = ref(''), logList = ref([]), logCounts = ref({}), logFilter = ref('all'), logLevel = ref('warning')
 // 代理IP缓存（节点+结果）存 localStorage：热更新重挂载时同节点直接恢复显示，不再查一遍（多次热更新连着查看起来像定时刷新）
 let ipCache = null; try { ipCache = JSON.parse(localStorage.getItem('vueclashmimo-v2-ip-cache') || 'null') } catch {}
 const editor=ref(''),editorText=ref(''),editorMax=ref(false),editorSubId=ref(null)
@@ -583,12 +298,12 @@ const fmtGB = n => (n ? String(parseFloat((n/1024**3).toFixed(2))) : '0') + 'GB'
 async function loadSubUrls(){ const m={...subUrls.value}; await Promise.all(subs.value.map(async x=>{ try{ m[x.id]=await apiInvoke('get-sub-url',x.id)||'' }catch{ m[x.id]='' } })); subUrls.value=m }
 // get-* 是读数据（config/订阅原文/链接），返回值绝不能当提示文字打到页面上
 async function call(ch, arg) { try { const r = await apiInvoke(ch, arg); if (err.value) err.value=''; if (typeof r === 'string' && !ch.startsWith('get-') && ch !== 'toggle' && ch !== 'tun') msg.value = r; return r } catch(e) { const m = e.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''); if (err.value !== m) err.value = m; throw e } } // 系统代理/TUN 开关不弹任何提示，开关状态本身就是反馈；真出错仍走 err 红字
-async function loadIpInfo(manual) { if (!running.value && !tun.value) { if (manual) err.value='系统代理/TUN 未开，内核未运行，不查代理 IP（已记 error.log）'; return } if (!subs.value.length) { ipInfo.value=null; return }
+async function loadIpInfo(manual) { if (!coreRunning.value && !running.value && !tun.value) { if (manual) { ipError.value='内核未运行，查不了代理 IP'; err.value=ipError.value } return } if (!subs.value.length) { ipInfo.value=null; ipError.value='没有订阅，先导入订阅'; return }
   // 只在切换节点时更新：同节点已查过/正在查就不重复查（挂载时 doRefresh 与 onMounted、切换时 refresh 与 seamlessSwitch 会各调一次，原来每次都真查两遍）；手动点刷新才强制重查
   if (!manual && (ipLoading.value || (ipInfo.value && lastIpQueriedNode === currentNode.value))) return
   const node = currentNode.value; lastIpQueriedNode = node; const seq=++ipSeq; ipLoading.value=true
-  try { const r=await apiInvoke('proxy-info'); if(seq!==ipSeq) return; if(r && r.ok===false) throw new Error(r.err||'查询失败'); ipInfo.value=r; ipInfoAt.value=new Date().toLocaleTimeString(); ipCache = { node, info: r }; try { localStorage.setItem('vueclashmimo-v2-ip-cache', JSON.stringify(ipCache)) } catch {} }
-  catch(e){ /* 查询失败不提示（主进程已写日志）：保留上次结果，同节点不重试，等下次切换节点或手动刷新再查 */ }
+  try { const r=await apiInvoke('proxy-info'); if(seq!==ipSeq) return; if(r && r.ok===false) throw new Error(r.err||'查询失败'); ipInfo.value=r; ipError.value=''; ipRetryAt=0; ipInfoAt.value=new Date().toLocaleTimeString(); ipCache = { node, info: r }; try { localStorage.setItem('vueclashmimo-v2-ip-cache', JSON.stringify(ipCache)) } catch {} }
+  catch(e){ if(seq===ipSeq) { ipError.value='查询失败：'+String(e?.message||e).replace(/^Error invoking remote method '[^']+': (Error: )?/,'')+'（当前节点可能连不通，15 秒后自动重试，也可点刷新）'; ipRetryAt=Date.now()+15000 } /* 失败原因显示在 IP 卡里，不弹框；保留上次结果，15 秒后自动重试，不再一直空白 */ }
   finally{ if(seq===ipSeq) ipLoading.value=false } }
 async function loadRules() { try { rulesInfo.value = await apiInvoke('rules-info') } catch (e) { console.warn('规则读取失败', e); if (page.value === 'rules') err.value = '规则读取失败：' + String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') } }
 async function addRule() { try { await call('add-rule', newRule.value); newRule.value=''; await loadRules() } catch {} }
@@ -639,11 +354,13 @@ async function doRefresh() {
   const hist = p.proxies?.[currentNode.value]?.history || []
   delayMs.value = delays.value[currentNode.value] || hist[hist.length - 1]?.delay || 0
   if (currentNode.value !== lastDetailNode) { lastDetailNode = currentNode.value; loadNodeDetail() } // 节点没变不每 3 秒查详情（主进程要翻订阅原文）
+  if (!ipInfo.value?.ip && coreRunning.value && subs.value.length && !ipLoading.value && Date.now() >= ipRetryAt) loadIpInfo()
   maybeAutoSwitch() // 延迟数据更新后才判定：美国 ≤300 不动、>300/连不通才换、香港兜底
   flushAutoTest() // 刚开代理/TUN：自动测全部节点（busy 时等开关操作结束再测，见 toggle/toggleTun）
 }
-async function toggle() { if (busy.value) return; if (!running.value && !subs.value.length) { msg.value=''; err.value='没有订阅，不能打开系统代理：先到「订阅」页导入订阅链接（错误已记入日志）'; page.value='sub'; return } busy.value = true; msg.value = ''; toggleError.value=''; try { await call('toggle', !running.value); await refresh() } catch(e) { msg.value=''; const m=String(e?.message||e); if(!m.startsWith('CONFLICT:')) toggleError.value='打开失败：'+m+'（系统代理已回滚未指向本软件，网络不受影响；详情记入 error.log）'; if (m.startsWith('CONFLICT:')) { err.value=''; if (window.confirm(m.slice(9)+'\n\n点「确定」接管系统代理（关闭本软件时还原原设置），点「取消」先关掉另一个代理软件。')) { try { await call('toggle-force', true) } catch(e2) { toggleError.value='接管失败：'+String(e2?.message||e2)+'（详情记入 error.log）' } } } await refresh().catch(()=>{}) } busy.value = false; flushAutoTest() }
-async function toggleTun() { if (busy.value) return; if (!tun.value && !window.confirm('TUN 是虚拟网卡，开启后 WhatsApp、Gemini 等所有应用流量都进内核过规则。\nmacOS 需要管理员权限，接下来会弹系统授权框，请输开机密码。')) return; busy.value = true; msg.value = ''; toggleError.value=''; try { await call('tun', !tun.value); await refresh() } catch(e) { toggleError.value='TUN 操作失败：'+String(e?.message||e)+'（详情记入 error.log）'; await refresh().catch(()=>{}) } busy.value = false; flushAutoTest() }
+async function toggle() { if (busy.value) return; if (!running.value && !subs.value.length) { msg.value=''; err.value='没有订阅，不能打开系统代理：先到「订阅」页导入订阅链接（错误已记入日志）'; page.value='sub'; return } busy.value = true; msg.value = ''; toggleError.value=''; try { await call('toggle', !running.value); await refresh() } catch(e) { msg.value=''; const m=String(e?.message||e); if(!m.startsWith('CONFLICT:')) toggleError.value='打开失败：'+m+'（系统代理已回滚未指向本软件，网络不受影响；详情记入 error.log）'; if (m.startsWith('CONFLICT:')) { err.value=''; if (await askConfirm(m.slice(9)+'\n\n点「确定」接管系统代理（关闭本软件时还原原设置），点「取消」先关掉另一个代理软件。')) { try { await call('toggle-force', true) } catch(e2) { toggleError.value='接管失败：'+String(e2?.message||e2)+'（详情记入 error.log）' } } } await refresh().catch(()=>{}) } busy.value = false; flushAutoTest() }
+// TUN 直接开关不弹确认框（2026-12-22 用户要求）；首次装特权助手仍需系统管理员密码框，那是系统框不是应用弹框
+async function toggleTun() { if (busy.value) return; busy.value = true; msg.value = ''; toggleError.value=''; try { await call('tun', !tun.value); await refresh() } catch(e) { toggleError.value='TUN 操作失败：'+String(e?.message||e)+'（详情记入 error.log）'; await refresh().catch(()=>{}) } busy.value = false; flushAutoTest() }
 // 无感切换：先预热新节点（delay 拨号建连+DNS），再只改选择器指向；不关现有连接、不重启内核、不动系统代理。
 // 切换中不设 busy、不清旧 IP，状态显示「切换中…」而非断开；旧连接走旧节点自然结束，新请求走新节点。
 async function seamlessSwitch(target, doSwitch) {
@@ -720,7 +437,7 @@ const onDocClick = e => { if (!e.target.closest?.('.p-auto-wrap')) autoMenuOpen.
 // loadFile 热刷新，放行；Cmd+Q 退出也放行不拦。打包新版主进程后 close 被主进程拦截 hide，本逻辑不触发。
 let closeTimer = null
 const onCloseRequested = () => { if (closingWindow.value) return; closingWindow.value = true; closeTimer = setTimeout(() => { apiInvoke('hide-window').catch(()=>{}); setTimeout(() => { closingWindow.value = false }, 60) }, 240) }
-onMounted(() => { window.api?.on?.('traffic', t => { if (disposed) return; const hist = downHistory.value; hist.push(Math.max(0, t?.down || 0)); hist.shift(); if (Number.isFinite(t?.downTotal)) downTotal.value = Math.max(0, t.downTotal); if (Number.isFinite(t?.todayDown)) trafficStats.value = t }); clockTimer = setInterval(() => { nowTick.value = Date.now(); refreshTrafficLogSize(false) }, 1000); document.addEventListener('click', onDocClick); window.api?.on?.('close-requested', onCloseRequested); window.api?.on?.('callback-alert', t => { if (!disposed) window.alert(String(t || '桌面 App 登录回调可能失败')) }); refresh().then(() => { refreshTrafficLogSize(true); loadIpInfo() }).catch(() => {}); networkTimer = setInterval(() => { if (!document.hidden) loadNetwork(false) }, 5000); refreshTimer = setInterval(() => { nowTick.value = Date.now(); if (!busy.value && !document.hidden && Date.now() >= refreshRetryAt) refresh().then(() => { refreshFailStreak = 0 }).catch(() => { refreshFailStreak++; refreshRetryAt = Date.now() + Math.min(15000, 3000 * 2 ** refreshFailStreak) }) }, 3000) })
+onMounted(() => { window.api?.on?.('traffic', t => { if (disposed) return; const hist = downHistory.value; hist.push(Math.max(0, t?.down || 0)); hist.shift(); if (Number.isFinite(t?.downTotal)) downTotal.value = Math.max(0, t.downTotal); if (Number.isFinite(t?.todayDown)) trafficStats.value = t }); clockTimer = setInterval(() => { nowTick.value = Date.now(); refreshTrafficLogSize(false) }, 1000); document.addEventListener('click', onDocClick); window.api?.on?.('close-requested', onCloseRequested); window.api?.on?.('callback-alert', t => { if (!disposed) toggleError.value=String(t || '桌面 App 登录回调可能失败') }); refresh().then(() => { refreshTrafficLogSize(true); loadIpInfo() }).catch(() => {}); networkTimer = setInterval(() => { if (!document.hidden) loadNetwork(false) }, 5000); refreshTimer = setInterval(() => { nowTick.value = Date.now(); if (!busy.value && !document.hidden && Date.now() >= refreshRetryAt) refresh().then(() => { refreshFailStreak = 0 }).catch(() => { refreshFailStreak++; refreshRetryAt = Date.now() + Math.min(15000, 3000 * 2 ** refreshFailStreak) }) }, 3000) })
 onUnmounted(() => { disposed = true; clearInterval(networkTimer); clearInterval(refreshTimer); clearInterval(clockTimer); clearTimeout(closeTimer); document.removeEventListener('click', onDocClick) })
 </script>
 <style>
@@ -1034,6 +751,7 @@ main{min-width:0}
 .p-exit-info{flex:1;display:flex;flex-direction:column;gap:3px;font-size:12.5px;color:#374151;min-width:0}
 .p-exit-info>div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .p-exit-info>div.p-provider{white-space:normal;word-break:break-word}
+.p-exit-info>div.p-ip-error{white-space:normal;word-break:break-word;color:#b91c1c;font-size:12px}
 .p-exit-ip{font-size:15px;font-weight:800;color:#111827;display:flex;align-items:center;gap:8px;white-space:nowrap}
 .p-exit-ip i{font-style:normal;background:#dbeafe;color:#2563eb;border-radius:5px;padding:1px 7px;font-size:11px;font-weight:600}
 .p-exit-foot{display:flex;gap:14px;background:#f5f8ff;border-radius:8px;padding:7px 10px;font-size:11.5px;color:#4b5563;white-space:nowrap;overflow:hidden;margin-top:auto}
@@ -1090,7 +808,7 @@ main{min-width:0}
 .p-auto-btn:hover,.p-auto-btn.open{background:linear-gradient(135deg,#dbeafe,#bfdbfe);color:#0f3f8f;box-shadow:0 4px 14px #2563eb33}
 .p-auto-chev{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:999px;background:#fff;color:#2563eb;transition:transform .3s ease;font-size:16px;flex:none}
 .p-auto-btn.open .p-auto-chev{transform:rotate(180deg)}
-.p-auto-menu{position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:40;width:100%;min-width:min(420px,92vw);max-height:440px;overflow:auto;background:#fff;border:1px solid #dbe2ef;border-radius:10px;box-shadow:0 12px 32px #1118272b;padding:4px;transform-origin:top left}
+.p-auto-menu{position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:40;width:100%;min-width:min(380px,92vw);max-height:440px;overflow:auto;background:#fff;border:1px solid #dbe2ef;border-radius:10px;box-shadow:0 12px 32px #1118272b;padding:4px;transform-origin:top left}
 @keyframes autoDrop{from{opacity:0;transform:translateY(-5px) scale(.98)}to{opacity:1;transform:none}}
 .p-auto-item{min-height:44px;padding:10px 14px;font-size:15px;cursor:pointer;border-radius:10px}
 @media(max-width:1050px){.p-flag{width:30px;height:30px;font-size:17px}.p-node-name b{font-size:14px}}
@@ -1310,4 +1028,202 @@ button,input{font-size:15px}select{font-size:14.5px}
 .p-aside .p-brand-text b{font-size:16.5px;letter-spacing:0;white-space:nowrap}
 @media(max-width:1080px){.p-aside .p-brand{gap:7px;padding:4px 2px 16px}.p-aside .p-brand-icon,.p-aside .p-brand-icon img{width:32px;height:32px}.p-aside .p-brand-text b{font-size:14.5px}}
 @media(max-width:960px){.p-aside .p-brand{gap:6px;padding:3px 0 12px}.p-aside .p-brand-icon,.p-aside .p-brand-icon img{width:28px;height:28px}.p-aside .p-brand-text b{font-size:12.5px}}
+.confirm-mask{position:fixed;inset:0;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;z-index:99}.confirm-box{background:#fff;color:#1e293b;border-radius:14px;padding:20px;max-width:420px;width:90%;box-shadow:0 18px 50px rgba(0,0,0,.25)}.confirm-box p{margin:0 0 16px;line-height:1.6;font-size:14px}.confirm-btns{display:flex;gap:10px;justify-content:flex-end}
+
+/* 窗口紧凑（2026-12-21 用户：窗口太大）：默认980x660，侧栏176，菜单16px/44px，卡片收紧，首页结构不变 */
+.p-aside{width:176px;flex-basis:176px;padding:12px 10px 10px}
+.p-aside .p-brand{gap:7px;padding:2px 4px 12px}
+.p-aside .p-brand-icon,.p-aside .p-brand-icon img{width:32px;height:32px}
+.p-aside .p-brand-text b{font-size:15px}
+.p-aside nav button{gap:10px;margin:3px 0;padding:10px 12px;min-height:44px;border-radius:11px;font-size:16px;letter-spacing:.08em}
+.p-aside .menu-icon{width:22px}.p-aside .menu-icon .ui-icon{width:21px;height:21px}
+.page-body{padding:8px 10px}
+.p-home-cols{gap:10px}.p-home .p-left-col,.p-home .p-right-col{gap:10px}
+.p-home .p-card{padding:10px 13px;gap:6px}
+.p-home .p-auto-btn{min-height:44px;font-size:15px;padding:8px 14px}
+.p-home .p-fastest-item{padding:3px 8px}
+.p-home .p-net-row{padding:6px 0}.p-home .p-net-row.last{padding-bottom:6px}
+.p-home .p-mode-seg button{padding:7px 2px}
+.p-home .p-node-info{padding:6px 10px;gap:5px}
+@media(max-width:960px){.p-aside{width:148px;flex-basis:148px}}
+
+/* 代理IP卡与内核卡上下边框对齐（2026-12-21 用户）：两列flex比例不同+矮窗断点使底边错位；改同一网格，IP与内核同放第3行，顶/底边严格同线，节点卡跨1-2行对齐开关+模式 */
+@media(min-width:961px){
+  .page-body:has(>.p-home){display:flex;flex-direction:column}
+  .p-home{flex:1;min-height:0}
+  /* 当前节点/代理IP右侧空白减小（2026-12-22 用户）：右列内容短（节点名/IP/服务商左对齐），1.75fr 约502px 右半边空；改 1.18/1.32，980窗右列约409px（-93px），宽度匀给左列开关/模式/内核（内容两端对齐能填满），行对齐不变 */
+  .p-home-cols{flex:1;min-height:0;display:grid;grid-template-columns:minmax(300px,1.18fr) minmax(0,1.32fr);grid-template-rows:minmax(0,1.15fr) minmax(0,.8fr) minmax(0,1.45fr);gap:10px;align-items:stretch}
+  .p-home .p-left-col,.p-home .p-right-col{display:contents}
+  .p-home .p-right-col>.p-card:nth-child(1){grid-column:1;grid-row:1;min-height:0;justify-content:space-evenly}
+  .p-home .p-right-col>.p-card:nth-child(2){grid-column:1;grid-row:2;min-height:0;justify-content:space-evenly}
+  .p-home .p-kernel-card{grid-column:1;grid-row:3;min-height:0;justify-content:space-evenly}
+  .p-home .p-node-card{grid-column:2;grid-row:1/3;min-height:0}
+  .p-home .p-ip-card{grid-column:2;grid-row:3;min-height:0;justify-content:space-evenly}
+}
+
+/* 六页系统性紧凑（2026-12-22 用户：6个菜单页都太大）：只收 padding/gap/字号/行高/按钮开关/列表行高，
+   结构/颜色/延迟浅色/首页1.18+1.32列宽/IP与内核同行对齐全不变；980x660 与最小880x600 截图验证 */
+body{font-size:14px;line-height:1.4}
+.page-head{flex-basis:46px;padding:0 14px}
+.page-head h1{font-size:18px}
+.head-actions{gap:6px}
+.head-icon{padding:4px}.head-icon .ui-icon{width:17px;height:17px}
+.page-body{padding:6px 8px}
+button{padding:5px 12px;font-size:13.5px;border-radius:7px}
+.btn-group button:first-child{border-radius:7px 0 0 7px}.btn-group button:last-child{border-radius:0 7px 7px 0}
+.btn-group.small button{padding:3px 10px;font-size:13px}
+input{padding:6px 10px;font-size:13.5px;border-radius:7px}
+select{padding:6px 10px;min-height:34px;font-size:13.5px;border-radius:7px}
+.switch{width:42px;height:25px}.switch i{width:21px;height:21px}.switch.on i{transform:translateX(17px)}
+.switch.big{width:50px;height:30px}.switch.big i{width:26px;height:26px}.switch.big.on i{transform:translateX(20px)}
+.chip{font-size:11.5px;padding:1px 8px}
+.mini{padding:2px 8px;font-size:12px}
+.open-log-btn{padding:2px 8px;font-size:11.5px}
+.kv,.switch-row,.setting-row,.sub-line,.tbl{font-size:13.5px}
+.hint{font-size:13px}
+.chk{font-size:13px;gap:3px}.chk input{width:14px;height:14px}
+.search-row{gap:6px;margin:6px 8px 2px;min-height:32px}
+.search-row input[type=text],.search-row>input{height:32px}
+.log-level-select{min-height:32px;height:32px;padding:3px 6px}
+.toggle-error{margin:4px 0;padding:8px 10px;font-size:12.5px;line-height:1.45}
+.hidden-reason{margin:3px 8px 6px;padding:6px 10px;font-size:12px;line-height:1.45}
+.delay{font-size:12px;padding:2px 7px}
+.card{border-radius:12px}
+.card-head{gap:9px;padding:6px 13px}.card-head h2{font-size:15px}
+.icon-box{width:34px;height:34px;border-radius:10px}.icon-box .ui-icon{width:18px;height:18px}
+.icon-btn{font-size:24px;padding:6px 10px;min-width:40px;min-height:36px}
+.card-body{padding:12px;gap:6px}
+.mode-btn{padding:7px 12px;font-size:13.5px;border-radius:10px}
+.mode-row{gap:6px;padding:6px 0}
+.tbl{margin:8px 0}.tbl th,.tbl td{padding:6px}
+.node-box{padding:10px 12px;border-radius:10px}.field select{height:36px;font-size:14px}
+/* 侧栏：宽176不变，内部收紧 */
+.p-aside{padding:10px 8px 8px}
+.p-aside .p-brand{gap:7px;padding:2px 4px 9px}
+.p-aside .p-brand-icon,.p-aside .p-brand-icon img{width:30px;height:30px}
+.p-aside .p-brand-text b{font-size:14.5px}
+.p-aside nav button{gap:9px;margin:2px 0;padding:8px 10px;min-height:38px;border-radius:10px;font-size:15px}
+.p-aside .menu-icon{width:20px}.p-aside .menu-icon .ui-icon{width:20px;height:20px}
+.p-aside .menu-badge{font-size:11px;padding:0 7px}
+/* 首页 */
+.p-home{font-size:12.5px;gap:8px}
+.p-home-cols{gap:8px}.p-home .p-left-col,.p-home .p-right-col{gap:8px}
+.p-card{padding:8px 12px;gap:5px;border-radius:11px}
+.p-home .p-card{padding:8px 11px;gap:5px}
+.p-card-head{gap:7px;min-height:22px}.p-card-head h2,.p-home .p-card-head h2{font-size:13.5px}
+.p-head-icon .ui-icon{width:16px;height:16px}
+.p-link,.p-home .p-link{font-size:12.5px;padding:2px 3px}.p-link .ui-icon{width:14px;height:14px}
+.p-conn,.p-home .p-conn{font-size:11.5px;padding:2px 8px;border-radius:6px}
+.p-home .p-net-row{padding:4px 0;gap:9px}.p-home .p-net-row.last{padding-bottom:4px}
+.p-home .p-net-text b{font-size:13.5px}.p-home .p-net-text small{font-size:11.5px}
+.p-net-text{gap:1px}
+.p-mode-seg{padding:3px;gap:3px;border-radius:9px}
+.p-home .p-mode-seg button{padding:6px 2px;font-size:13px;border-radius:7px}
+.p-mode-card{padding-bottom:8px}
+.p-home .p-node-info{padding:5px 8px;gap:4px}
+.p-node-name-row{gap:6px}
+.p-flag{width:28px;height:28px;border-radius:8px;font-size:16px}
+.p-home .p-node-name b{font-size:13.5px}
+.p-node-name{gap:3px}
+.p-home .p-tags i{font-size:9px;padding:1px 4px}
+.green-text{font-size:11.5px}
+.p-home .p-off-note{padding:4px 8px;font-size:11px}
+.p-auto-wrap{padding:2px 2px 4px}
+.p-home .p-auto-btn{min-height:38px;font-size:14px;padding:7px 12px;border-radius:10px}
+.p-auto-chev{width:24px;height:24px}.p-auto-chev .ui-icon{width:14px;height:14px}
+.p-auto-menu{max-height:380px;padding:3px}
+.p-home .p-auto-item{min-height:36px;padding:7px 11px;font-size:13.5px;border-radius:8px}
+.p-node-item{font-size:13px;padding:6px 8px}
+.p-home .p-fastest-head{font-size:11px;padding:1px 8px}
+.p-home .p-fastest-item{font-size:11.5px;padding:2px 8px}
+.p-node-empty{padding:8px;font-size:13px}
+.p-home .p-exit-info{font-size:12px;gap:3px}
+.p-home .p-exit-ip{font-size:14px;gap:6px}.p-home .p-exit-ip i{font-size:10.5px;padding:1px 6px}
+.p-ip-error,.p-home .p-ip-err{font-size:11.5px}
+.p-home .p-kernel-name{font-size:15px}.p-kernel-name i{font-size:10.5px;padding:1px 6px}
+.p-home .p-kernel-ver{font-size:12px;margin-top:-3px}
+.p-kv{font-size:12px;gap:8px}.p-home .p-kv{padding:2px 0}
+.p-mem-bar{height:6px}
+.p-config-link{font-size:12.5px}.p-config-link .ui-icon{width:13px;height:13px}
+.p-home .p-pill{font-size:11.5px;padding:2px 8px}
+.p-copy{padding:1px 2px}.p-copy .ui-icon{width:13px;height:13px}
+@media(min-width:961px){.p-home-cols{gap:8px}}
+/* 节点页 */
+.p-proto-count{font-size:12.5px}
+.p-proto-note{font-size:12px;line-height:1.45}
+.p-protos{gap:4px}.p-protos button{font-size:12px;padding:4px 7px;border-radius:7px}
+.p-proto-num{font-size:10.5px;margin-left:4px}.p-proto-now{font-size:9.5px;margin-left:4px}
+.p-proto-foot{font-size:12px;padding-top:6px}
+.group{border-radius:12px;margin-bottom:8px;padding:6px 12px 10px}
+.group-head{gap:8px;padding:6px 0}.group-head b{font-size:14.5px}
+.group-now{font-size:12.5px}
+.group .hidden-reason{margin:0 0 6px}
+.nodes{grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:6px}
+.node{height:48px;border-radius:10px;padding:0 7px 0 10px;gap:6px}
+.node.active{padding-left:7px}
+.node-name{font-size:14px;line-height:1.3}.node-type{font-size:11px;margin-top:2px}
+/* 订阅页 */
+.import-row{gap:6px;margin:0 8px 2px;padding-top:6px;height:38px}
+.import-row.name-row{height:32px}
+.url-box input{height:32px;padding-right:30px}
+.url-icon{padding:3px}.url-icon .ui-icon{width:15px;height:15px}
+.import-btn{height:32px;padding:0 13px}
+.p-sub-traffic-card{margin:6px 8px 2px;padding:9px 12px 8px;border-radius:11px}
+.p-sub-traffic-head{font-size:12.5px}.p-sub-traffic-head b{font-size:14px}
+.p-sub-traffic-stats{gap:10px;margin-top:6px}
+.p-sub-traffic-stats span{font-size:11.5px}
+.p-sub-traffic-stats b{font-size:15px;min-height:19px;margin-top:1px}
+.p-sub-traffic-card .p-traffic-svg{height:52px}
+.p-wave-now{font-size:12px;padding:1px 8px}
+.p-traffic-foot{font-size:12px}.hl-speed{font-size:13.5px}.hl-peak{font-size:13px}
+.p-sub-traffic-log{margin-top:3px;gap:8px;font-size:11.5px}
+.p-sub-traffic-time{margin-top:4px;padding-top:4px;font-size:11.5px}
+.sub-grid{gap:6px;padding:6px 2px 8px;margin:0 4px}
+.sub-card{padding:8px 13px 9px}
+.sub-card.selected{padding-left:10px}
+.sub-head h2{font-size:16.5px;line-height:22px;width:calc(100% - 30px)}
+.sub-head .drag{margin-left:-4px}.drag .ui-icon{width:14px;height:14px}
+.sub-refresh{padding:2px}
+.sub-line{height:22px;gap:12px}
+.sub-data{font-size:13px;line-height:1.65;margin-top:1px}
+.sub-card .sub-progress{margin:6px 0 1px}
+.ctx-menu{width:188px;padding:5px;border-radius:10px}
+.ctx-menu button{padding:7px 9px;font-size:13px;border-radius:7px}
+.rename-box{padding:14px;gap:10px;border-radius:13px}
+.rename-box input{height:34px;padding:0 10px;border-radius:8px}
+/* 规则页 */
+.rule-list{border-radius:12px;margin:6px 8px;padding:6px 12px;max-height:calc(100vh - 190px)}
+.rule-row{gap:8px;min-height:36px;font-size:13px}
+.rule-no{width:30px}.rule-type{width:118px}.rule-src{width:64px}
+/* 日志页 */
+.log-box{font-size:12.5px;line-height:1.55;max-height:calc(100vh - 205px)}
+.log-lv{width:56px}
+/* 设置页 */
+.grid{gap:10px}
+.setting-box{padding:6px 13px 9px;margin-bottom:10px}
+.setting-box h3{font-size:15px;margin:6px 0 3px}
+.setting-row{padding:4px 7px;border-radius:7px;gap:10px}
+.chev{font-size:16px}.chev .ui-icon{width:14px;height:14px}
+.port-edit{gap:5px}.port-edit input{width:88px;padding:4px 7px}
+.p-port-row{font-size:13px;padding:3.5px 0}
+.p-port-foot{font-size:12.5px;padding-top:7px}
+.dot-blue,.dot-purple,.dot-green,.dot-orange{width:8px;height:8px}
+/* 编辑器/确认框 */
+.editor{border-radius:14px;padding:13px;gap:10px}
+.code-wrap{font-size:12.5px;line-height:1.55;border-radius:10px}
+.line-nos{padding:10px 7px}.code-hl{left:40px;padding:10px;min-width:calc(100% - 40px)}
+.code-wrap textarea{padding:10px}
+.confirm-box{border-radius:12px;padding:16px}
+.confirm-box p{margin:0 0 12px;line-height:1.55;font-size:13.5px}
+.confirm-btns{gap:8px}
+/* 最小窗880：侧栏148，品牌/菜单再收一档，品牌名不超边框 */
+@media(max-width:960px){
+  .p-aside{padding:10px 7px 8px}
+  .p-aside .p-brand{gap:6px;padding:2px 2px 9px}
+  .p-aside .p-brand-icon,.p-aside .p-brand-icon img{width:26px;height:26px}
+  .p-aside .p-brand-text b{font-size:12px}
+  .p-aside nav button{gap:7px;padding:7px 8px;min-height:36px;font-size:14px;letter-spacing:.04em}
+  .p-aside .menu-icon{width:19px}.p-aside .menu-icon .ui-icon{width:19px;height:19px}
+  .page-head{padding:0 12px}
+}
 </style>
