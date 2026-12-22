@@ -3652,6 +3652,7 @@ name = "vue-clash-mimo-v2"
 version = "2.0.0"
 dependencies = [
  "chrono",
+ "libc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

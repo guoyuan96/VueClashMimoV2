@@ -297,5 +297,17 @@
 - 其他：`update-check` 网络失败/非 JSON/空数据友好中文提示。
 - 验证：`cargo test` 14/14、`npm test` 38/38、`vite build` 通过；Rust 改动需重新打包生效。
 
+## 2026-12-22 TUN/系统代理/内核/退出全链路修复（#bug #TUN #系统代理 #内核 #退出 #真机点测）
+
+- 用户反馈：TUN 打开弹框、TUN 开/关都失败；TUN 失败连带系统代理无法开关/无法上网；内核总启动失败；要求打开 App 就启动内核、退出 App 结束、启动别弹桌面权限框。按要求先扫 error.log/core.log 再修。
+- 日志定位（12:14 旧包）：TUN「未验证到接管…路由证据」因多条分流路由被误杀（前轮已改覆盖 ≥90% 判定）；系统代理指向已退出 Clash Verge 的失效 127.0.0.1:7897 被当冲突，且关闭时还原旧快照导致整机断网；启动弹 TCC 因 release 仍探测 CARGO_MANIFEST_DIR/桌面路径（前轮已改为数据目录）；内核启动失败后确认 root 内核可常驻，问题在关 TUN/失败路径会 stop_core。
+- TUN（app.rs dispatch "tun"）：删除 prev_snapshot/restore_snapshot；对标 Clash Verge 只 patch enable_tun_mode 热重载。打开：内核未起走 ensure_core（内含接管验证），已起则 reload_config_tx + verify_tun_takeover；关闭：先 monitor_tun_learn(flush=true) 学最后一波，reload 后轮询 20×150ms 确认 utun/分流路由撤掉才算成功。任何失败只回滚 TUN 开关（开失败确保关、关失败恢复开）并返回错误，内核常驻不杀、系统代理不动；start_core_inner 接管验证失败也只回滚 tun 配置不再 stop_core；ensure_core 遇「未接管/TUN 特权助手」不重试（避免被“内核已在运行”当成功）。TUN 全程无确认框（前端 toggleTun 直调 tun 通道）。
+- 系统代理（detect_conflict/stop_system_proxy_only/start_all）：新增 local_endpoint_alive（本机 host 250ms TCP 探测是否真在监听，非本机按活着算），失效的本机端口不算冲突，V2 直接接管；删除接管前快照与还原逻辑，关闭只关闭指向本软件的代理，不再还原别的软件留下的 7897 死快照；start_all/stop 清 proxy_cache 强制重读系统代理状态；确认弹框文案改为「只关闭指向本软件的代理，不还原旧设置」。
+- 退出/内核：cleanup 等待 4s→8s（先关系统代理再停内核，防 networksetup 串行调用耗尽时间留下孤儿 root 内核）；新增 libc 依赖与 SIGTERM/SIGINT/SIGHUP 兜底（信号处理器只置 AtomicBool，后台线程调 cleanup 后 exit），kill/系统关机也能清理系统代理与停内核。
+- 真机点测（新包 12-23 00:25 打包、桌面 .app，App pid 45677 / root 内核 45752）：启动即 `内核已以管理员权限常驻启动 pid=45752` + `内核已启动（内核常驻，系统代理未开、TUN未开）`，无桌面权限弹框（截图核对）；点系统代理接管 45617，networksetup web/secure/socks 三项均指 127.0.0.1:45617，curl 经 45617→204、直连百度 200、apple 200；系统代理开着点 TUN 开：无弹框，日志「TUN 已接管数据包：虚拟网卡 utun7 已创建，分流路由走 utun7（热重载，内核未重启）」，ifconfig 有 inet 198.19.0.1、netstat 多条 198.19.0.1→utun7 分流路由，联网正常；点 TUN 关：日志「TUN 已关闭（热重载，内核常驻未杀，系统代理继续可用…）」，utun/分流路由 0 条、内核仍在、系统代理开关未动；代理向外部关闭时看门狗记「系统代理已被外部关闭，V2 同步为关闭、不抢回（内核常驻不杀）」；SIGTERM 45677：日志「收到退出信号（SIGTERM/SIGINT），退出前清理：关系统代理、停内核」→ mihomo shutting down，App/mihomo 进程消失、utun 0 条、系统代理三项 Enabled:No。
+- 验证：`npm test` 41/41（新增 TUN 失败隔离/失效端口不冲突/不还原快照/关闭确认路由撤/SIGTERM 兜底回归锁）；`cargo test --offline` 15/15（新增 dead_local_proxy_not_conflict）；`npx tauri build --bundles app` 成功（跳过 DMG 打包失败步骤）；renderer-dist 已同步、桌面 .app 已替换。
+- 备注：点测期间本机 Clash Verge 在运行并占用 7897（活端口），且检测到另有并发操作在切同一 App 开关，冲突弹框分支本轮未稳定复现（12:30 旧包真机验证过弹框与确定接管），以单测+代码路径核对为准。
+
 ## 更新日志
+- 2026-12-22 TUN/系统代理/内核/退出修复：TUN 失败只回滚不杀内核不动系统代理、关 TUN 确认 utun/分流路由撤掉、TUN 全程无弹框；失效本机代理端口不算冲突、关闭不还原旧快照；cleanup 8 秒；SIGTERM/SIGINT/SIGHUP 兜底清理；真机点测通过（单测 41/41、cargo 15/15）。
 - 2026-12-22 代码扫描修复：终端环境变量清理 panic 修复、state.json 损坏备份提示、配置临时文件并发唯一化与原子回滚、自动切节点守卫复位、热更新路径防符号链接越界与根路径修复、子进程回收。

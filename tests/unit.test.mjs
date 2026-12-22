@@ -195,10 +195,44 @@ test('启动互斥等待者接手启动，不直接报启动中', () => {
 })
 test('TUN对标ClashVerge: root内核常驻热重载，关TUN不杀内核', () => {
   const rs = read('../src-tauri/src/app.rs')
-  assert.match(rs, /Clash Verge（feat\/proxy\.rs toggle_tun_mode/)
-  assert.match(rs, /elevated_running && core_running\(shared\)/)
+  assert.match(rs, /Clash Verge toggle_tun_mode 只 patch enable_tun_mode/)
+  assert.match(rs, /sh\.run\.tun_hot_reload_only\(sh\.core_pid\)/)
   assert.match(rs, /TUN 已关闭（热重载，内核常驻未杀/)
-  assert.match(rs, /need_elevated_restart/)
+  assert.match(rs, /if was_running && !elevated \{ stop_core\(shared\); \}/)
+})
+test('TUN失败隔离: 只回滚TUN配置，不杀内核、不动系统代理，关闭需确认路由已撤', () => {
+  const rs = read('../src-tauri/src/app.rs')
+  // 启动路径验证失败绝不 stop_core（旧写法会把内核停掉，让已开的系统代理指向死端口断网）
+  assert.doesNotMatch(rs, /Err\(e\) => \{ stop_core\(shared\); return Err\(e\); \}/)
+  assert.match(rs, /Err\(e\) => \{\s*\/\/ 只回滚 TUN 配置，绝不杀内核、不动系统代理/)
+  assert.match(rs, /已回滚 TUN 配置，内核保持运行、系统代理未受影响/)
+  assert.match(rs, /内核保持运行、系统代理未受影响/)
+  // 开失败确保关、关失败恢复开；关闭要等 utun/分流路由真撤掉
+  assert.match(rs, /let rollback_to = if on \{ false \} else \{ true \};/)
+  assert.match(rs, /tun_takeover_iface\(&ifc, &ns, &rt\)\.is_none\(\) \{ removed = true; break; \}/)
+  // ensure_core 对 TUN 失败不重试（重试会被“内核已在运行”掩盖成成功）
+  assert.match(rs, /e\.contains\("未接管"\)/)
+})
+test('系统代理开关: 失效的本机冲突端口不算占用；关闭不还原别的软件留下的死快照', () => {
+  const rs = read('../src-tauri/src/app.rs')
+  assert.match(rs, /fn local_endpoint_alive\(host: &str, port: u16\) -> bool/)
+  assert.match(rs, /!is_ours\(x, port\) && local_endpoint_alive\(host, p as u16\)/)
+  assert.doesNotMatch(rs, /restore_snapshot|prev_snapshot/)
+  assert.match(rs, /不再把接管前别的软件留下的快照还原回去/)
+  assert.match(rs, /sh\.proxy_cache = None; \/\/ 强制重读/)
+  assert.match(rs, /rx\.recv_timeout\(Duration::from_secs\(8\)\)/)
+  assert.match(rs, /打开失败已回滚系统代理设置/)
+})
+test('退出兜底: SIGTERM/SIGINT 也清理系统代理与内核；接管确认不再说还原原设置', () => {
+  const rs = read('../src-tauri/src/app.rs')
+  assert.match(rs, /libc::signal\(libc::SIGTERM, h\)/)
+  assert.match(rs, /libc::signal\(libc::SIGINT, h\)/)
+  assert.match(rs, /install_term_cleanup\(shared\.clone\(\)\)/)
+  assert.match(rs, /cleanup\(&shared\);\s*\n\s*std::process::exit\(0\)/)
+  assert.match(read('../src-tauri/Cargo.toml'), /^libc = "0\.2"$/m)
+  const vue = read('../src/App.vue')
+  assert.match(vue, /只关闭指向本软件的代理，不还原旧设置/)
+  assert.doesNotMatch(vue, /关闭本软件时还原原设置/)
 })
 
 test('抄ClashVerge 6条: RunState单一事实源+配置事务+内核常驻+模块拆分+IPC类型化+点测清单', () => {
