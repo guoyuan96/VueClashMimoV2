@@ -308,6 +308,27 @@
 - 验证：`npm test` 41/41（新增 TUN 失败隔离/失效端口不冲突/不还原快照/关闭确认路由撤/SIGTERM 兜底回归锁）；`cargo test --offline` 15/15（新增 dead_local_proxy_not_conflict）；`npx tauri build --bundles app` 成功（跳过 DMG 打包失败步骤）；renderer-dist 已同步、桌面 .app 已替换。
 - 备注：点测期间本机 Clash Verge 在运行并占用 7897（活端口），且检测到另有并发操作在切同一 App 开关，冲突弹框分支本轮未稳定复现（12:30 旧包真机验证过弹框与确定接管），以单测+代码路径核对为准。
 
+## 2026-12-23 全量扫描修复落地 + 系统代理/TUN 真机功能复核（#bug #性能 #安全 #TUN #系统代理 #内核 #真机点测）
+
+- 扫描报告：docs/全量代码扫描与架构分析.md（技术栈 Tauri2+Rust+Vue3+Vite6+mihomo、双入口网络原理、44 IPC 通道、内存实测 App 主进程 48.1MB）。本轮按“先保证系统代理/TUN 正常使用”修复：
+- state.json 原子写：写 `state.json.tmp-<pid>-<seq>` + `sync_all()` + rename，损坏文件读取后保留 .bak 备份恢复；不再直接覆盖半截写。
+- 订阅脏规则：`subscription_rules` 缺策略段的规则（如 `DOMAIN,x`、`DOMAIN,c,no-resolve`）直接跳过，不再补成 `DOMAIN,PROXY` 让 `mihomo -t` 整份失败；逻辑规则（AND/OR/NOT）按括号深度 `split_top_level` 拆分，不被内部逗号拆坏。
+- sidecar 日志管道：空行不再 `break` 退出读取线程（否则约 64KB 日志塞满管道卡死内核），只有读错误/EOF 才退出。
+- 内核自动拉起退避：新增 restart_fails/restart_next_at，瞬时失败 2→4→8…上限 60s，永久失败（授权取消/找不到内核/端口冲突/配置校验/助手不可用/未接管）5 分钟后再试，避免每秒 build_config+写配置+校验+sudo 风暴。
+- 关闭系统代理只关“指向本软件端口的 (服务,协议)”（不再一票关掉所有服务），并绕过缓存回读；不还原旧快照。
+- cleanup 并行：关系统代理与停内核并行（各 8 秒预算内）避免 networksetup 串行超时留孤儿 root 内核；SIGTERM/SIGINT/SIGHUP 兜底验证通过（kill -TERM 后 App/mihomo 均消失）。
+- V1 种子订阅竞态：下载完成后若内核已运行立即 reload_core 热重载，节点页不再一直空等到手动操作。
+- 内核配置保存保护：external-controller*/external-ui*/listeners 由应用统一管理，改值拒绝保存；tun.enable 必须走首页 TUN 开关（带接管验证/回滚）。
+- 热更新服务器：并发连接上限 16、单行 2KB、请求头合计 8KB、读写各 5 秒超时、线程栈 128KB；单实例握手改随机 nonce（`ClashMimoV2 focus <hex>` 必须原样回显）。
+- 终端环境变量 rc：不存在且关闭时跳过、循环清全部标记、改前备份 .vueclashmimo.bak 原子写，修复标记倒置时 replace_range panic。
+- core_running 改用 `libc::kill(pid,0)`（EPERM 视为存活），去掉每秒多次 fork `/bin/kill`。
+- 前端业务错误捕获：ctxEditProfile/ctxCopyUrl/openKernelConfig/openEditor/saveEditor/saveDns 等补 try/catch，失败只回传 error.log 不弹全局错误框。
+- 最小窗首页排版：880×600 仍两列（左列系统代理/TUN+代理模式+内核，右列当前节点+代理IP），卡片自适应高度、整体可滚动；桌面 961+ 不变。
+- TUN 特权助手：新装写 v3 硬化解（只跑 root 属主内核副本、sudoers 仅免密 start/stop/status、配置按 SUDO_USER 推导并校验属主）；**老机器已装 v1/v2 继续沿用原 start bin dir log 参数免密**，不强制升级弹管理员密码框。实测本机 12-21 装的 v1 助手：TUN 开/关全程无弹框。
+- 真机点测（12-24 00:12 新包，App 50134 / root 内核 50197）：启动即「内核已以管理员权限常驻启动」「内核已启动（系统代理未开、TUN未开）」；点系统代理弹冲突确认框（7897 Clash Verge 活端口）→ 点确定接管，Wi-Fi 三项均指向 127.0.0.1:45617，curl 经 45617→204、直连百度 200；点 TUN 开无弹框，日志「TUN 已接管数据包：虚拟网卡 utun7 已创建，分流路由走 utun7（热重载，内核未重启）」，ifconfig 见 198.19.0.1、netstat 14 条 utun 路由；点 TUN 关日志「TUN 已关闭（热重载，内核常驻未杀…）」，utun/路由清零、内核 pid 不变、经 45617 仍 200/204；再点系统代理关，UI 变 off、核心保持运行、直连正常（OS 随后被外部 Clash Verge 重新设回 7897 是其自身行为，非本应用还原）；SIGTERM 退出清理日志与进程消失验证通过。
+- 测试：`npm test` 42/42（新增助手版本兼容断言）、`cargo test --offline` 17/17（新增订阅脏规则/热更新限行单测）、`npx tauri build --bundles app` 成功；renderer-dist 已同步，桌面 .app 已替换。
+
 ## 更新日志
+- 2026-12-23 全量扫描修复：state 原子写、订阅脏规则跳过、sidecar 空行不断流、自动拉起退避、只关指向本软件代理、退出并行清理、V1 种子热重载、内核配置保护、热更新限流+单实例 nonce、core_running 免 fork、前端业务错误不弹框、最小窗两列；TUN 助手 v3 硬化并兼容老 v1/v2 免密；真机点测系统代理/TUN/联网/退出通过（单测 42/42、cargo 17/17）。
 - 2026-12-22 TUN/系统代理/内核/退出修复：TUN 失败只回滚不杀内核不动系统代理、关 TUN 确认 utun/分流路由撤掉、TUN 全程无弹框；失效本机代理端口不算冲突、关闭不还原旧快照；cleanup 8 秒；SIGTERM/SIGINT/SIGHUP 兜底清理；真机点测通过（单测 41/41、cargo 15/15）。
 - 2026-12-22 代码扫描修复：终端环境变量清理 panic 修复、state.json 损坏备份提示、配置临时文件并发唯一化与原子回滚、自动切节点守卫复位、热更新路径防符号链接越界与根路径修复、子进程回收。

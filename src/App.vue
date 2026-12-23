@@ -143,12 +143,12 @@ async function ctxAction(ch){ const id=subMenu.value.s.id; subMenu.value=null; a
 function ctxRename(){ renameSub.value=subMenu.value.s; renameText.value=subMenu.value.s.name; subMenu.value=null }
 async function saveRename(){ const id=renameSub.value.id; renameSub.value=null; busy.value=true; try{ await call('rename-sub',{id,name:renameText.value.trim()}); await refresh() }catch{} busy.value=false }
 function ctxNodes(){ const name=subMenu.value.s.name; subMenu.value=null; nodeSearch.value=''; collapsed.value={...collapsed.value,[name]:false}; page.value='proxy'; refresh() }
-async function ctxEditProfile(){ const s=subMenu.value.s; subMenu.value=null; editorSubId.value=s.id; editorText.value=await call('get-sub-profile',s.id)||''; editor.value='profile' }
-async function ctxCopyUrl(){ const id=subMenu.value.s.id; subMenu.value=null; const url=await call('get-sub-url',id); await copyText(url) }
+async function ctxEditProfile(){ const s=subMenu.value.s; subMenu.value=null; try { editorSubId.value=s.id; editorText.value=await call('get-sub-profile',s.id)||''; editor.value='profile' } catch {} }
+async function ctxCopyUrl(){ const id=subMenu.value.s.id; subMenu.value=null; try { const url=await call('get-sub-url',id); await copyText(url) } catch {} }
 function closeEditor(clearMsg){ editor.value=''; editorText.value=''; editorSubId.value=null; editorMax.value=false; if(clearMsg) msg.value='' } // 取消/关闭即清文本，配置内容不留在页面内存里
-async function openKernelConfig(){ editorText.value=await call('get-kernel-config')||''; editor.value='kernel' }
-async function openEditor(k){editorText.value=await call('get-global-extend',k)||'';editor.value=k}
-async function saveEditor(){ if(editor.value==='traffic-log'){ try{ const r=await call('save-traffic-log',editorText.value); if(Number.isFinite(r?.size)) trafficLogSize.value=r.size; msg.value='traffic.log 已保存' }catch(e){ err.value='保存日志失败：'+(e.message||e); return } } else if(editor.value==='kernel') await call('save-kernel-config',editorText.value); else if(editor.value==='profile') await call('save-sub-profile',{id:editorSubId.value,text:editorText.value}); else await call('save-global-extend',{kind:editor.value,text:editorText.value}); closeEditor(); await refresh().catch(()=>{}) }
+async function openKernelConfig(){ try { editorText.value=await call('get-kernel-config')||''; editor.value='kernel' } catch {} }
+async function openEditor(k){try{editorText.value=await call('get-global-extend',k)||'';editor.value=k}catch{}}
+async function saveEditor(){ if(editor.value==='traffic-log'){ try{ const r=await call('save-traffic-log',editorText.value); if(Number.isFinite(r?.size)) trafficLogSize.value=r.size; msg.value='traffic.log 已保存' }catch(e){ err.value='保存日志失败：'+(e.message||e); return } } else { try { if(editor.value==='kernel') await call('save-kernel-config',editorText.value); else if(editor.value==='profile') await call('save-sub-profile',{id:editorSubId.value,text:editorText.value}); else await call('save-global-extend',{kind:editor.value,text:editorText.value}) } catch { return } } closeEditor(); await refresh().catch(()=>{}) }
 async function pasteEditor(){try{editorText.value=await apiInvoke('read-clipboard')}catch(e){err.value='粘贴失败：剪贴板读不到，用 Cmd+V 手动粘贴'}}
 function formatEditor(){editorText.value=editorText.value.split('\n').map(x=>x.trimEnd()).join('\n')}
 const highlight=t=>t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/^([A-Za-z0-9_-]+)(:)/gm,'<b class=hl-key>$1</b>$2').replace(/(#.*)$/gm,'<i class=hl-com>$1</i>')
@@ -167,7 +167,7 @@ const hiddenByGroup = computed(() => { const m = {}; const ctx = visibilityCtx()
 const groupHidden = g => hiddenByGroup.value[g.name] || { total: 0, visible: 0, timeout: 0, slow: 0, hidden: 0, allHidden: false }
 const pageHidden = computed(() => hiddenStats(proxyGroups.value.flatMap(g => filteredNodes(g)), visibilityCtx()))
 const ruleSearch = ref(''), ruleRegex = ref(false), ruleCase = ref(false)
-const dnsOverride=ref(''),ipv6=ref(false); async function saveDns(){await call('settings',{dnsOverride:dnsOverride.value,ipv6:ipv6.value});msg.value='DNS/IPv6 已保存并热更新'}
+const dnsOverride=ref(''),ipv6=ref(false); async function saveDns(){ try { await call('settings',{dnsOverride:dnsOverride.value,ipv6:ipv6.value}); msg.value='DNS/IPv6 已保存并热更新' } catch { await refresh().catch(()=>{}) } }
 const logSearch = ref(''), logRegex = ref(false), logCase = ref(false), logPaused = ref(false), logDesc = ref(true), logClearedAt = ref(0)
 function makeMatcher(text, useRegex, caseSensitive) {
   if (!text) return { fn: () => true, err: '' }
@@ -281,7 +281,7 @@ const lastDelayAt = ref('')
 const apiInvoke = (ch, arg) => { if (!window.api?.invoke) return Promise.reject(new Error('接口未加载（Tauri 桥接没挂上），订阅还在本机没丢；请 Cmd+Q 完全退出 VueClashMimo V2 再重新打开')); return window.api.invoke(ch, arg) }
 async function copyText(t){ if(!t) return false; try{ await apiInvoke('copy-text', String(t)); msg.value='已复制'; return true }catch{ try{ await navigator.clipboard.writeText(String(t)); return true }catch{ err.value='复制失败'; return false } } }
 async function copyProtocol(pr){ if (!pr) return; if (await copyText(pr.template)) { copiedProto.value=pr.label; setTimeout(()=>{ if(copiedProto.value===pr.label) copiedProto.value='' }, 2500) } }
-async function toggleLan(){ allowLan.value=!allowLan.value; await call('settings',{allowLan:allowLan.value}); msg.value=allowLan.value?'已允许局域网连接':'已关闭局域网连接' }
+async function toggleLan(){ allowLan.value=!allowLan.value; try { await call('settings',{allowLan:allowLan.value}); msg.value=allowLan.value?'已允许局域网连接':'已关闭局域网连接' } catch { allowLan.value=!allowLan.value } }
 async function pickDns(e){ if(e.target.value==='custom'){ page.value='settings'; refresh() } else { dnsOverride.value=''; await saveDns() } }
 async function loadNodeDetail(){ const name = currentNode.value; if (!name) { nodeDetail.value = null; return } try{ const d = await apiInvoke('node-detail', name); if (currentNode.value === name) nodeDetail.value = d }catch{ /* 查失败保留上次详情，不闪空 */ } }
 const pageTitle = computed(() => ({home:'首页',proxy:'节点',sub:'订阅',rules:'规则',logs:'日志',settings:'设置'})[page.value])
@@ -309,9 +309,9 @@ async function loadRules() { try { rulesInfo.value = await apiInvoke('rules-info
 async function addRule() { try { await call('add-rule', newRule.value); newRule.value=''; await loadRules() } catch {} }
 async function delRule(r) { try { await call('delete-rule', r); await loadRules() } catch {} }
 async function restoreRules() { try { await call('restore-rules'); await loadRules() } catch {} }
-async function clearLogs(){await call('clear-logs');logList.value=[];logCounts.value={};logClearedAt.value=0}
+async function clearLogs(){ try { await call('clear-logs'); logList.value=[]; logCounts.value={}; logClearedAt.value=0 } catch {} }
 async function loadLogs() { try { const r = await apiInvoke('logs'); logList.value = r.logs; logCounts.value = r.counts; logLevel.value = r.logLevel } catch (e) { console.warn('日志读取失败', e); if (page.value === 'logs') err.value = '日志读取失败：' + String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') } }
-async function saveLogLevel() { await call('settings', { logLevel: logLevel.value }) }
+async function saveLogLevel() { try { await call('settings', { logLevel: logLevel.value }) } catch { await refresh().catch(()=>{}) } }
 let networkInFlight = false
 async function loadNetwork(force) { if (networkInFlight && !force) return; networkInFlight = true; try { const n = await apiInvoke('network-info', !!force); wifi.value = n.wifi; ethernet.value = n.ethernet || [] } catch(e) { wifi.value = { ok:false, err:e.message } } finally { networkInFlight = false } }
 // refresh 合并：3 秒定时器与手动操作撞车时不并发跑两遍；进行中再调只排队补跑一次，保证操作后状态不丢
@@ -404,7 +404,7 @@ function maybeAutoSwitch() {
   lastAutoSwitchAt = Date.now()
   seamlessSwitch(target, async () => { await apiInvoke('select-proxy', { group: '全球智能', name: target }) })
 }
-async function setMode(m) { mode.value = m; await call('mode', m) }
+async function setMode(m) { const prev = mode.value; mode.value = m; try { await call('mode', m) } catch { mode.value = prev } }
 async function importSub() { if (!subUrl.value) return; busy.value = true; try { const r = await call('import-sub', {url: subUrl.value, name: subName.value}); msg.value = r.msg; subUrl.value=''; subName.value=''; await refresh() } catch {} busy.value = false }
 async function pasteSub() { try { subUrl.value = String(await apiInvoke('read-clipboard')||'').trim() } catch (e) { err.value = '粘贴失败：剪贴板读不到，用 Cmd+V 手动粘贴订阅链接' } }
 async function refreshAllSubs() { busy.value = true; let fail = 0; for (const s of subs.value) { try { await call('refresh-sub', s.id) } catch { fail++ } } await refresh().catch(()=>{}); if (fail) err.value = `全部更新：${subs.value.length - fail} 个成功，${fail} 个失败（原因看日志）`; busy.value = false }
@@ -428,7 +428,7 @@ async function testDelay(g) {
   } catch(e) { err.value='测速没测成：'+String(e?.message||e)+'。这次不记 Timeout，节点不会被隐藏（详情记入 error.log）' } finally { testing.value = new Set() }
 }
 async function testCurrentNode() { if (!currentNode.value || busy.value || testing.value.size) return; busy.value = true; testing.value = new Set([currentNode.value]); const t0 = Date.now(); try { const d = await call('delay', currentNode.value); const wait = 1000 - (Date.now() - t0); if (wait > 0) await new Promise(r => setTimeout(r, wait)); delays.value = mergeDelayResults(delays.value, d); recordDelayResults(d); if (typeof d?.[currentNode.value] === 'number') { delayMs.value = d[currentNode.value]; lastDelayAt.value = new Date().toLocaleTimeString() } } catch {} testing.value = new Set(); busy.value = false }
-async function saveSettings() { await call('settings', {port: port.value, autostart: autostart.value}) }
+async function saveSettings() { try { await call('settings', {port: port.value, autostart: autostart.value}) } catch { await refresh().catch(()=>{}) } } // 校验失败等业务错误：只记 error.log，不再变成未捕获拒绝弹「界面出错」全局框（点测 2026-12-23 复现）
 // 定时器/监听句柄全保存，卸载时清理：热更新重挂载不叠加（traffic 监听 preload 没暴露 off，用 disposed 守卫挡住旧回调）
 let disposed = false, networkTimer = null, refreshTimer = null, clockTimer = null, refreshFailStreak = 0, refreshRetryAt = 0
 const onDocClick = e => { if (!e.target.closest?.('.p-auto-wrap')) autoMenuOpen.value = false }
@@ -1225,5 +1225,28 @@ select{padding:6px 10px;min-height:34px;font-size:13.5px;border-radius:7px}
   .p-aside nav button{gap:7px;padding:7px 8px;min-height:36px;font-size:14px;letter-spacing:.04em}
   .p-aside .menu-icon{width:19px}.p-aside .menu-icon .ui-icon{width:19px;height:19px}
   .page-head{padding:0 12px}
+}
+
+/* 最小窗首页两列（2026-12-23 用户：窗口缩到最小后一行一个，要一行 2 个排版）：
+   880×600 最小窗仍保留两列——左列 系统代理/TUN + 代理模式 + 内核，右列 当前节点 + 代理 IP（与桌面 961+ 左右一致），
+   卡片自然高度、整体纵向可滚动；961+ 桌面网格区不变 */
+@media (min-width:760px) and (max-width:960px){
+  .page-body:has(>.p-home){display:block;flex:1;min-height:0;overflow-y:auto;padding:6px 8px}
+  .p-home{flex:none;height:auto}
+  .p-home-cols{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);gap:8px;align-items:start}
+  .p-home .p-left-col,.p-home .p-right-col{display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0}
+  .p-home .p-left-col{order:2}.p-home .p-right-col{order:1}
+  .p-home .p-left-col>.p-card,.p-home .p-right-col>.p-card{flex:none!important;min-height:auto!important;justify-content:flex-start}
+  .p-home .p-node-grid,.p-home .p-node-info,.p-home .p-fastest,.p-home .p-exit-row{flex:none}
+  .p-home .p-card{padding:8px 10px;gap:4px}
+  .p-home .p-card-head h2{font-size:13.5px}
+  .p-home .p-auto-btn{min-height:38px;font-size:14px;padding:6px 10px}
+  .p-home .p-fastest-item{padding:2px 7px;font-size:12.5px}
+  .p-home .p-net-row{padding:4px 0}
+  .p-home .p-mode-seg button{padding:6px 2px;font-size:13px}
+  .p-home .p-kv{font-size:12px;padding:2px 0}
+  .p-home .p-node-info{padding:5px 8px;gap:4px}
+  .p-home .p-flag{width:30px;height:30px;font-size:17px}
+  .p-home .p-node-name b{font-size:14px}
 }
 </style>

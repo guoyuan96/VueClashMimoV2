@@ -155,12 +155,16 @@ test('TUN特权助手免密：首次装助手，之后sudo -n开/关不再弹密
   assert.match(rs, /NOPASSWD/)
   assert.match(rs, /visudo -cf/)
   assert.match(rs, /ensure_tun_helper/)
-  assert.match(rs, /"\/usr\/bin\/sudo", &\["-n", TUN_HELPER_PATH, "start"/)
+  assert.match(rs, /"\/usr\/bin\/sudo", &\["-n", TUN_HELPER_PATH, "start"\]\)/) // v3 无参数启动
+  assert.match(rs, /"start",\s*&bin\.to_string_lossy\(\), &dir\.to_string_lossy\(\)/) // 老 v1/v2 沿用原参数免密
   assert.match(rs, /"\/usr\/bin\/sudo", &\["-n", TUN_HELPER_PATH, "stop"\]/)
-  // 助手严格校验：只认 mihomo 内核 + 本应用配置/日志目录，pid 进程名含 mihomo 才 kill
-  assert.match(rs, /\*\/mihomo-\*/)
+  // 助手 v3 加固：只运行 root 属主内核副本、不接收调用方路径参数、配置按 SUDO_USER 推导并校验属主
+  assert.match(rs, /TUN_HELPER_KERNEL/)
   assert.match(rs, /VueClashMimoV2\/mihomo/)
   assert.match(rs, /alive_pid/)
+  assert.match(rs, /u="\$SUDO_USER"/)
+  assert.doesNotMatch(rs, /\*\/mihomo-\*[^\n]*\*\/mihomo/)
+  assert.match(rs, /let hv = tun_helper_version\(\)\.unwrap_or\(3\);/) // 只有老 v1/v2 才带 bin/dir/log，v3 恒无参数
 })
 test('TUN残留内核回收：端口被占先回收再启动，stop等端口释放', () => {
   const rs = read('../src-tauri/src/app.rs')
@@ -220,7 +224,7 @@ test('系统代理开关: 失效的本机冲突端口不算占用；关闭不还
   assert.doesNotMatch(rs, /restore_snapshot|prev_snapshot/)
   assert.match(rs, /不再把接管前别的软件留下的快照还原回去/)
   assert.match(rs, /sh\.proxy_cache = None; \/\/ 强制重读/)
-  assert.match(rs, /rx\.recv_timeout\(Duration::from_secs\(8\)\)/)
+  assert.match(rs, /Instant::now\(\) \+ Duration::from_secs\(8\)/) // 8 秒预算内关代理与停内核并行
   assert.match(rs, /打开失败已回滚系统代理设置/)
 })
 test('退出兜底: SIGTERM/SIGINT 也清理系统代理与内核；接管确认不再说还原原设置', () => {
@@ -282,10 +286,10 @@ test('CV逐行对照: 助手已装恒root常驻，TUN开关不换内核；助手
   assert.doesNotMatch(rs, /if tun && cfg!\(target_os = "macos"\) \{\s*\n\s*let log = core_log_file/)
   // 认领残留后热重载同步配置
   assert.match(rs, /认领的残留 root 内核还跑着旧配置/)
-  // 助手v2: pidfile丢失也能scan认领/stop，只认本应用mihomo
-  assert.match(rs, /helper v2/)
+  // 助手v3: pidfile丢失也能scan认领/stop，只认 root 属主且含本应用配置目录的 mihomo
+  assert.match(rs, /helper v3/)
   assert.match(rs, /scan_pids\(\)/)
-  assert.match(rs, /\[m\]ihomo/)
+  assert.match(rs, /\$2 == 0 && \$0 ~ \/VueClashMimoV2/)
 })
 
 test('三者独立对标CV: 内核打开起退出停，TUN/系统代理互不读写', () => {
@@ -383,4 +387,54 @@ test('12:02真机四项: TUN分流路由验证/换节点落盘+root日志尾随/
   assert.match(rs, /系统代理已被外部关闭，V2 同步为关闭、不抢回/)
   // root 内核存活真检查，不只看 pid 记录
   assert.match(rs, /Operation not permitted/)
+})
+
+test('2026-12-23 全量扫描修复回归: 原子state/脏规则跳过/写配置先验内核/关代理只关ours/退避/并行退出/热更新限流/内核配置保护/首页最小窗两列', () => {
+  const rs = read('../src-tauri/src/app.rs')
+  // P0 state.json 原子写 + .bak 恢复
+  assert.match(rs, /static STATE_SAVE_SEQ: AtomicU64/)
+  assert.match(rs, /state\.json\.tmp-\{\}-\{\}/)
+  assert.match(rs, /f\.sync_all\(\)\?/)
+  assert.match(rs, /json\.bak/)
+  assert.match(rs, /已从备份 \{\} 恢复/)
+  // P1 订阅脏规则（缺策略段）跳过，不再拼成 DOMAIN,PROXY；逻辑规则按括号深度拆
+  assert.match(rs, /fn split_top_level\(s: &str\) -> Vec<String>/)
+  assert.match(rs, /if parts\.len\(\) < 3 \{ continue; \}/)
+  // P1 sidecar 日志管道空行不退出线程
+  assert.match(rs, /Ok\(l\) => \{ if !l\.is_empty\(\) \{ push_log\(&shared2, &l\); \} \}/)
+  // P1 自动拉起退避（连续失败次数 + 下次时间）
+  assert.match(rs, /restart_fails: u32/)
+  assert.match(rs, /restart_next_at: i64/)
+  assert.match(rs, /1000i64 << sh\.restart_fails\.min\(6\)/)
+  assert.match(rs, /300_000/)
+  // P1 关闭系统代理只关指向本软件的 (服务,协议)
+  assert.match(rs, /关闭只关“指向本软件端口”的 \(服务, 协议\)/)
+  assert.match(rs, /-setwebproxystate", &svc, "off"/)
+  // P1 cleanup 并行：关代理与停内核互不阻塞
+  assert.match(rs, /stop_system_proxy_only\(&shared2\); let _ = tx\.send/);
+  assert.match(rs, /stop_core\(&shared3\); let _ = tx2\.send/)
+  // P1 V1 种子下载后竞态热重载
+  assert.match(rs, /if downloaded && core_running\(&s3\)/)
+  // P2 write_config 二进制不存在直接报错不提交
+  assert.match(rs, /找不到 mihomo 内核文件（配置未提交）/)
+  // P2 save_kernel_config 保护控制口/listeners 与 tun.enable
+  assert.match(rs, /由应用统一管理，不能修改（未保存）/)
+  assert.match(rs, /TUN 开关请用首页「TUN 模式」切换/)
+  // P2 热更新服务器限流/限行/写超时
+  assert.match(rs, /static HOT_CONNS: std::sync::atomic::AtomicUsize/)
+  assert.match(rs, /fn read_line_limited/)
+  assert.match(rs, /set_write_timeout\(Some\(Duration::from_secs\(5\)\)\)/)
+  // P2 单实例握手随机 nonce
+  assert.match(rs, /fn single_nonce\(\) -> String/)
+  assert.match(rs, /is_focus_response\(&buf, &nonce\)/)
+  // P2 终端 rc：不存在且关闭跳过、循环清全部标记、备份+原子写
+  assert.match(rs, /if !on && !existed \{ continue; \}/)
+  assert.match(rs, /if existed \{ let _ = std::fs::copy\(&f, f\.with_extension\("vueclashmimo\.bak"\)\); \}/)
+  // 性能：core_running 直接 libc::kill 探活
+  assert.match(rs, /libc::kill\(pid as libc::pid_t, 0\)/)
+  // UI：最小窗 880 仍两列首页
+  const vue = vueAll()
+  assert.match(vue, /@media \(min-width:760px\) and \(max-width:960px\)/)
+  assert.match(vue, /最小窗首页两列/)
+  assert.match(vue, /\.p-home-cols\{display:grid;grid-template-columns:minmax\(0,1\.05fr\) minmax\(0,1fr\)/)
 })
