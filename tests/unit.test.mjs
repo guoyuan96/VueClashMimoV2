@@ -119,7 +119,7 @@ test('开代理内核启动失败: 重试一次+回滚系统代理+开关下方�
   assert.match(rs, /内核启动失败，1 秒后自动重试一次/)
   assert.match(rs, /打开失败已回滚系统代理设置/)
   assert.match(vue, /toggleError/)
-  assert.match(vue, /系统代理已回滚未指向本软件/)
+  assert.match(vue, /系统代理未指向本软件、网络不受影响/)
 })
 test('TUN/系统代理开关均不弹确认框（打开系统代理直接接管，禁止 window.confirm/alert）', () => {
   const vue = read('../src/App.vue')
@@ -239,7 +239,7 @@ test('退出兜底: SIGTERM/SIGINT 也清理系统代理与内核；接管确认
   assert.match(read('../src-tauri/Cargo.toml'), /^libc = "0\.2"$/m)
   const vue = read('../src/App.vue')
   assert.doesNotMatch(vue, /还原原设置|还原旧设置/)
-  assert.match(vue, /系统代理已回滚未指向本软件/)
+  assert.match(vue, /系统代理未指向本软件、网络不受影响/)
   assert.match(vue, /没有订阅，不能打开系统代理/)
 })
 
@@ -386,10 +386,10 @@ test('12:02真机四项: TUN分流路由验证/换节点落盘+root日志尾随/
   const verify = rs.slice(rs.indexOf('fn verify_current_node_or_switch'), rs.indexOf('fn start_all'))
   assert.match(verify, /query_proxy_ip_once\(ip_port\)/)
   assert.doesNotMatch(verify, /delay_one_result/)
-  // 看门狗重新接管被外部改走的系统代理（旧“同步为关闭、不抢回”已被 2026-12-24 需求取代）
+  // 看门狗与 Clash Verge 等互斥：其他软件占用（系统代理/TUN）时让出、不抢回、不杀内核
   assert.doesNotMatch(rs, /系统代理被关闭，自动恢复/)
-  assert.doesNotMatch(rs, /V2 同步为关闭、不抢回/)
-  assert.match(rs, /已按开关状态重新接管回/)
+  assert.doesNotMatch(rs, /已按开关状态重新接管回/)
+  assert.match(rs, /检测到其他代理软件占用（\{\}），本软件互斥让出/)
   // root 内核存活真检查，不只看 pid 记录
   assert.match(rs, /Operation not permitted/)
 })
@@ -443,7 +443,7 @@ test('2026-12-23 全量扫描修复回归: 原子state/脏规则跳过/写配置
   assert.match(vue, /最小窗首页两列/)
   assert.match(vue, /\.p-home-cols\{display:grid;grid-template-columns:minmax\(0,1\.05fr\) minmax\(0,1fr\)/)
 })
-test('2026-12-24 核心三件事: 热重载保留所选节点/系统代理直接接管与IP同路径/系统代理+TUN+内核互不联动', () => {
+test('2026-12-24 核心三件事: 热重载保留所选节点/系统代理互斥拒绝与IP同路径/系统代理+TUN+内核互不联动', () => {
   const rs = read('../src-tauri/src/app.rs')
   const vue = read('../src/App.vue')
   // 1) 每次 PUT /configs 热重载后立刻按 state 重新落节点选择（否则 Selector 重置成第一个节点：
@@ -466,12 +466,13 @@ test('2026-12-24 核心三件事: 热重载保留所选节点/系统代理直接
   const pi = rs.slice(rs.indexOf('fn proxy_info'), rs.indexOf('// ---- 硬件信息'))
   assert.match(pi, /let port = state_port\(shared\) as u16;/)
   assert.doesNotMatch(pi, /ip_check_port/)
-  // 3) 打开系统代理不再因 Clash Verge/其他软件占 OS 代理被 CONFLICT 拦住，直接接管；端口独立不冲突
+  // 3) 打开系统代理与 Clash Verge 等其他代理软件互斥：对方占用时直接拒绝并保持原样，不抢不弹框
   const startAll = rs.slice(rs.indexOf('fn start_all'), rs.indexOf('fn monitor_tun_learn'))
   assert.doesNotMatch(startAll, /CONFLICT:|另一个代理软件正在管网络|另一个代理软件正在管/)
   assert.doesNotMatch(startAll, /if !force && !sibling_only/)
-  assert.match(startAll, /系统代理原指向其他代理软件/)
-  assert.match(startAll, /本软件直接接管为 127\.0\.0\.1:\{\}/)
+  assert.match(startAll, /if let Some\(other\) = foreign_occupancy\(shared\)/)
+  assert.match(startAll, /本软件与它互斥、不能同时打开/)
+  assert.match(startAll, /level=warning 打开系统代理已拒绝/)
   assert.doesNotMatch(rs, /CONFLICT:/)
   assert.doesNotMatch(vue, /CONFLICT:/)
   // 4) 系统代理开关不碰 TUN 状态；TUN 分支不碰系统代理；内核生命周期只跟 App 启动/退出
@@ -491,7 +492,7 @@ test('2026-12-24 核心三件事: 热重载保留所选节点/系统代理直接
   const tunFn = vue.slice(vue.indexOf('async function toggleTun'), vue.indexOf('// 无感切换'))
   assert.doesNotMatch(tunFn, /call\('toggle'|'toggle'|set_system_proxy/)
 })
-test('2026-12-24 多网卡主用服务判定: 系统代理只认主用服务/看门狗2秒重读并重新接管/差异写回读补写', () => {
+test('2026-12-24 多网卡主用服务判定: 系统代理只认主用服务/与ClashVerge等互斥让出不抢/差异写回读补写', () => {
   const rs = read('../src-tauri/src/app.rs')
   // 主用服务：route get default 网卡 → networksetup -listnetworkserviceorder 的 Device 映射
   assert.match(rs, /fn active_service_name\(\) -> Option<String>/)
@@ -504,21 +505,38 @@ test('2026-12-24 多网卡主用服务判定: 系统代理只认主用服务/看
   assert.match(rs, /fn proxy_owner\(states: &Value, port: u64\) -> ProxyOwner/)
   assert.match(rs, /fn proxy_is_ours\(states: &Value, port: u64\) -> bool/)
   assert.match(rs, /非主用服务（仍指向 45617）/)
-  // 看门狗：2 秒一轮、只读主用服务、被改走或被关闭都重新接管（不再把 desired_proxy 改回 false）
+  // 互斥判定：其他活着的外部代理端口 + 外部 TUN 接管
+  assert.match(rs, /fn other_live_proxies\(states: &Value, port: u64\) -> Vec<String>/)
+  assert.match(rs, /fn foreign_tun_takeover\(ifconfig: &str, netstat: &str, route_default: &str\) -> Option<String>/)
+  assert.match(rs, /fn foreign_occupancy\(shared: &SharedState\) -> Option<String>/)
+  assert.match(rs, /其他代理软件正在使用系统代理/)
+  assert.match(rs, /其他代理软件的 TUN 正在接管流量/)
+  // 看门狗：5 秒一轮被动同步（不再 2 秒抢回）；其他软件占用就同步让出，不抢回、不杀内核；外部关闭也同步关闭
   const wd = rs.slice(rs.indexOf('fn watchdog_loop'), rs.indexOf('// ---- 订阅下载'))
-  assert.match(wd, /Duration::from_secs\(2\)/)
+  assert.match(wd, /Duration::from_secs\(5\)/)
   assert.match(wd, /active_proxy_state_raw\(\)/)
-  assert.match(wd, /ProxyOwner::Off => "主用服务系统代理被关闭\/清空"/)
-  assert.match(wd, /match set_system_proxy\(&shared, true\)/)
-  assert.doesNotMatch(wd, /desired_proxy = false/)
-  assert.match(wd, /已按开关状态重新接管回 127\.0\.0\.1:\{\}/)
+  assert.match(wd, /other_live_proxies\(&states, port\)/)
+  assert.match(wd, /foreign_tun_takeover\(&ifc, &ns, &rt\)/)
+  assert.doesNotMatch(wd, /set_system_proxy\(&shared, true\)/)
+  assert.doesNotMatch(wd, /proxy_reassert_at/)
+  assert.match(wd, /检测到其他代理软件占用（\{\}），本软件互斥让出/)
+  assert.match(wd, /系统代理已不再由本软件接管/)
+  assert.match(wd, /sh\.run\.desired_proxy = false/)
+  assert.match(wd, /o\.insert\("tun"\.into\(\), json!\(false\)\)/)
+  // TUN 入口同样互斥：其他软件占用时拒绝开启（关 TUN 永远允许）
+  assert.match(rs, /TUN 未开启：\{\}。本软件与它互斥、不能同时打开/)
+  assert.match(rs, /level=warning 开启 TUN 已拒绝/)
   // set_system_proxy：只写与本软件端口不一致的协议 + 回读补写最多 4 轮；关闭后回读确认无本软件残留
   const ssp = rs.slice(rs.indexOf('fn set_system_proxy('), rs.indexOf("const MARK: &str"))
   assert.match(ssp, /for attempt in 0\.\.4/)
   assert.match(ssp, /let ok_now = st\.get\(kind\)/)
   assert.match(ssp, /if proxy_is_ours\(&after, port\)/)
   assert.match(ssp, /if states_any_ours\(&states, port\)/)
-  // 界面 state 与启动恢复都按主用服务判定
+  // 界面 state 与启动恢复都按主用服务判定；界面拿到被其他软件占用的描述用于提示互斥未抢占
   assert.match(rs, /let system_on = proxy_is_ours\(&states, port\)/)
   assert.match(rs, /let ours = proxy_is_ours\(&states, port\); \/\/ 只看主用服务/)
+  assert.match(rs, /out\.insert\("systemProxyOwner"\.into\(\)/)
+  assert.match(rs, /out\.insert\("systemProxyOther"\.into\(\)/)
+  assert.match(read('../src/App.vue'), /proxyOther\.value = s\.systemProxyOwner === 'other'/)
+  assert.match(read('../src/components/HomePage.vue'), /本软件与它互斥未抢占/)
 })

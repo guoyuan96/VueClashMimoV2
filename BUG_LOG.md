@@ -352,7 +352,23 @@
   - 探针注入已清理：数据目录 `renderer-dist/` 为干净构建（无 probe.js）。
 - 备注：02:27 桌面 `VueClashMimoV2.app` 被外部移走（Desktop 目录 mtime 02:27:16）导致进程被结束，系统代理残留死端口 45617；重新部署后启动即识别主用服务指向本软件并拉起内核恢复。App 被强杀/崩溃不会走 cleanup，会残留 OS 代理，下次启动自愈；正常退出（Cmd+Q/SIGTERM）清理干净。
 
+## 2026-12-24 V2 与 Clash Verge 互斥（#互斥 #系统代理 #TUN #看门狗 #真机点测）
+
+- 背景：上一版看门狗每 2 秒把系统代理重新接管回 45617，Clash Verge 的 guard 又改回 7897，两边同时显示已打开、来回抢，流量走错导致 V2 无法上网，也干扰正在用的 Clash Verge。新口径：V2 与 Clash Verge 必须互斥，不能同时打开，不互相抢写。
+- 互斥判定（`app.rs`）：`other_live_proxies`（主用服务启用的协议指向其他“活着”的本机端口，250ms TCP 探活；死端口不算占用）、`foreign_tun_takeover`（存在非 198.19.0.1 的 utun 且默认/分流路由覆盖 >=90% IPv4 即外部 TUN 接管）、`foreign_occupancy`（以上任一命中）。
+- 打开入口拒绝：`start_all` 与 `"tun"` 开启分支在改任何状态前调用 `foreign_occupancy`，命中即返回业务错误并写 warning 日志，不弹确认框、不写 OS 代理、不热重载、不杀内核；关 TUN 始终允许（让出）。`"tun"` 分支加 `proxy_busy_guard` 防看门狗半途误判。
+- 看门狗重写为 5 秒被动同步（不再抢）：读取主用服务归属 + 外部活端口 + 外部 TUN；有其他软件占用时立即让出——只关指向本软件的 (服务,协议)、TUN 同步置 false 并热重载、desired_proxy=false、we_set_proxy=false，日志“检测到其他代理软件占用（…），本软件互斥让出…”；无占用但系统代理被外部关闭或只剩失效死端口则同步关闭、不抢回。
+- `state` 接口新增 `systemProxyOwner`（ours/off/other）与 `systemProxyOther`；前端 `App.vue` 存 `proxyOther`，首页在未连接时显示“系统代理正由其他代理软件占用（…）· 本软件与它互斥未抢占，要用本软件请先关闭对方”；`toggle` 失败后缀改为“系统代理未指向本软件、网络不受影响”。
+- 清理：移除 `Shared.proxy_reassert_at`；`start_all` 不再走 `detect_conflict` 直接接管日志。
+- 测试：`npm test` 44/44（更新旧接管断言并加互斥断言）；`cargo test` 18/18（新增 `mutual_exclusion_helpers` 覆盖外部 TUN/活端口/死端口/本软件自身）；`npx tauri build --bundles app` 成功（81.68 MiB，md5 `4cf8d8bd636cfd770e069755c833004e`）。
+- 真机点测（12-24 02:43 新包，App pid 94075 / root 内核 pid 94135；Clash Verge 运行占 7897）：
+  - Verge 占用时：点系统代理/TUN 均无弹框、直接拒绝并在开关下方红字显示互斥原因；OS 代理保持 Wi-Fi=7897、10G/Thunderbolt off，内核 pid 不变；界面从启动即显示“未连接”及“正由其他代理软件占用…未抢占”。
+  - 临时结束 Verge 界面进程（内核仍监听 7897）并关闭 OS 代理状态后点系统代理：成功打开，三服务均 45617，google 204 / baidu 200，出口 IP `142.0.138.58` 与所选节点 [Ghepler] 美国硅谷6 一致，`proxy-info` 一致，内核 pid 不变；此时 TUN 开/关回归通过（utun7 创建/撤销、系统代理保持 on、google 204、内核 pid 不变）。
+  - 重开 Clash Verge：Verge 将 Wi-Fi 改回 7897 后，V2 5 秒内让出并记录“检测到其他代理软件占用（系统代理 …7897…），本软件互斥让出…”，只关 10G/Thunderbolt 的 45617，desired_proxy=false、界面未连接并提示占用，内核常驻；持续观察无来回抢（OS 恒定 7897，Verge 经 7897 google 204）。
+  - 探针注入已清理，数据目录 `renderer-dist` 为干净构建。
+
 ## 更新日志
+- 2026-12-24 V2 与 Clash Verge 互斥：其他软件活着占用主用服务系统代理/其 TUN 接管时，打开系统代理与 TUN 直接拒绝并显示原因；看门狗改 5 秒被动同步，占用或外部关闭即让出（只关本软件代理、TUN 同步关闭，不抢回、不杀内核）；state 增 systemProxyOwner/Other，首页提示“被其他代理软件占用”；真机点测双向互斥通过（单测 44/44、cargo 18/18，md5 `4cf8d8bd636cfd770e069755c833004e`）。
 - 2026-12-24 核心三件事与多网卡修复：热重载后 apply_selection 保留所选节点/智能分组切节点落盘；查 IP 与接管验证改走系统代理同一 mixed 端口并移除 ip-check；系统代理打开直接接管无确认框（删 ConfirmDialog/toggle-force/CONFLICT）；新增主用网络服务判定（active_service_name/ProxyOwner），看门狗 2 秒只读主用服务、被改走/关闭即重新接管；set_system_proxy 差异写+回读补写 4 轮；启动/退出竞态防孤儿内核；真机点测系统代理/三模式/TUN/退出全通过（单测 44/44、cargo 17/17）。
 - 2026-12-23 全量扫描修复：state 原子写、订阅脏规则跳过、sidecar 空行不断流、自动拉起退避、只关指向本软件代理、退出并行清理、V1 种子热重载、内核配置保护、热更新限流+单实例 nonce、core_running 免 fork、前端业务错误不弹框、最小窗两列；TUN 助手 v3 硬化并兼容老 v1/v2 免密；真机点测系统代理/TUN/联网/退出通过（单测 42/42、cargo 17/17）。
 - 2026-12-22 TUN/系统代理/内核/退出修复：TUN 失败只回滚不杀内核不动系统代理、关 TUN 确认 utun/分流路由撤掉、TUN 全程无弹框；失效本机代理端口不算冲突、关闭不还原旧快照；cleanup 8 秒；SIGTERM/SIGINT/SIGHUP 兜底清理；真机点测通过（单测 41/41、cargo 15/15）。

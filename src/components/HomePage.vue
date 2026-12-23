@@ -12,7 +12,8 @@
               <span class="p-head-spacer"></span>
               <button class="p-link" :disabled="busy" @click="testCurrentNode"><Icon name="gauge"/> 测速</button>
             </div>
-            <div v-if="!running && !tun" class="p-off-note">系统代理未开启 · 当前流量没有走这个节点；延迟是上次测速记录</div>
+            <div v-if="!running && !tun && !proxyOther" class="p-off-note">系统代理未开启 · 当前流量没有走这个节点；延迟是上次测速记录</div>
+            <div v-else-if="!running && !tun && proxyOther" class="p-off-note conflict-on">系统代理正由其他代理软件占用（{{ proxyOther }}）· 本软件与它互斥未抢占，要用本软件请先关闭对方</div>
             <div v-else-if="!running && tun" class="p-off-note tun-on">系统代理未开启，但 TUN 已开启 · 流量经虚拟网卡走这个节点</div>
             <div class="p-node-grid">
               <div class="p-node-info">
@@ -86,6 +87,6 @@
 </template>
 <script setup>
 import Icon from './Icon.vue'
-defineProps(['running', 'switching', 'coreUptime', 'busy', 'testCurrentNode', 'tun', 'flagText', 'currentNode', 'displayNode', 'cleanNodeName', 'testing', 'delayClass', 'delayMs', 'nodeDetail', 'nodeTypes', 'autoSelectNodes', 'pickAutoNode', 'nodeLabel', 'delays', 'homeFastestNodes', 'ipLoading', 'loadIpInfo', 'copyText', 'ipInfo', 'ipError', 'ipPlaceCn', 'toggle', 'toggleTun', 'toggleError', 'modeTiles', 'mode', 'setMode', 'coreRunning', 'version', 'rulesInfo', 'openKernelConfig'])
+defineProps(['running', 'switching', 'coreUptime', 'busy', 'testCurrentNode', 'tun', 'flagText', 'currentNode', 'displayNode', 'cleanNodeName', 'testing', 'delayClass', 'delayMs', 'nodeDetail', 'nodeTypes', 'autoSelectNodes', 'pickAutoNode', 'nodeLabel', 'delays', 'homeFastestNodes', 'ipLoading', 'loadIpInfo', 'copyText', 'ipInfo', 'ipError', 'ipPlaceCn', 'toggle', 'toggleTun', 'toggleError', 'proxyOther', 'modeTiles', 'mode', 'setMode', 'coreRunning', 'version', 'rulesInfo', 'openKernelConfig'])
 const autoMenuOpen = defineModel('autoMenuOpen')
 </script>

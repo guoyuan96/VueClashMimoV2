@@ -28,7 +28,7 @@
 
 <div class="page-body">
 
-<HomePage v-if="page==='home'" v-model:auto-menu-open="autoMenuOpen" :running="running" :switching="switching" :core-uptime="coreUptime" :busy="busy" :test-current-node="testCurrentNode" :tun="tun" :flag-text="flagText" :current-node="currentNode" :display-node="displayNode" :clean-node-name="cleanNodeName" :testing="testing" :delay-class="delayClass" :delay-ms="delayMs" :node-detail="nodeDetail" :node-types="nodeTypes" :auto-select-nodes="autoSelectNodes" :pick-auto-node="pickAutoNode" :node-label="nodeLabel" :delays="delays" :home-fastest-nodes="homeFastestNodes" :ip-loading="ipLoading" :load-ip-info="loadIpInfo" :copy-text="copyText" :ip-info="ipInfo" :ip-error="ipError" :ip-place-cn="ipPlaceCn" :toggle="toggle" :toggle-tun="toggleTun" :toggle-error="toggleError" :mode-tiles="modeTiles" :mode="mode" :set-mode="setMode" :core-running="coreRunning" :version="version" :rules-info="rulesInfo" :open-kernel-config="openKernelConfig"/>
+<HomePage v-if="page==='home'" v-model:auto-menu-open="autoMenuOpen" :running="running" :switching="switching" :core-uptime="coreUptime" :busy="busy" :test-current-node="testCurrentNode" :tun="tun" :flag-text="flagText" :current-node="currentNode" :display-node="displayNode" :clean-node-name="cleanNodeName" :testing="testing" :delay-class="delayClass" :delay-ms="delayMs" :node-detail="nodeDetail" :node-types="nodeTypes" :auto-select-nodes="autoSelectNodes" :pick-auto-node="pickAutoNode" :node-label="nodeLabel" :delays="delays" :home-fastest-nodes="homeFastestNodes" :ip-loading="ipLoading" :load-ip-info="loadIpInfo" :copy-text="copyText" :ip-info="ipInfo" :ip-error="ipError" :ip-place-cn="ipPlaceCn" :toggle="toggle" :toggle-tun="toggleTun" :toggle-error="toggleError" :proxy-other="proxyOther" :mode-tiles="modeTiles" :mode="mode" :set-mode="setMode" :core-running="coreRunning" :version="version" :rules-info="rulesInfo" :open-kernel-config="openKernelConfig"/>
 
 <div class="card" v-if="false">
           <div class="card-head"><span class="icon-box green"><Icon name="wifi"/></span><h2>Wi-Fi 硬件</h2>
@@ -102,6 +102,7 @@ const modeList = [['rule','规则'],['global','全局'],['direct','直连']]
 const subUrls = ref({})
 const page = ref('home'), running = ref(false), coreRunning = ref(false), coreStartedAt = ref(0), nowTick = ref(Date.now()), busy = ref(false), switching = ref(false), closingWindow = ref(false)
 const msg = ref(''), err = ref(''), toggleError = ref('') // 开关失败专用可见提示：显示在系统代理/TUN 开关下方，成功或再点即清
+const proxyOther = ref('') // 主用服务系统代理被其他代理软件（如 Clash Verge）占用时的描述，界面提示互斥未抢占
 // 红色错误提示框已删除：所有 err 只写 error.log（后端 pushLog level=error 追加），界面不显示、不闪
 let lastErrLogged='', lastErrLoggedAt=0
 function logErr(v){ const m=String(v||'').trim(); if(!m||(m===lastErrLogged&&Date.now()-lastErrLoggedAt<60000))return; lastErrLogged=m; lastErrLoggedAt=Date.now(); try{ apiInvoke('client-error', m).catch(()=>{}) }catch{} }
@@ -325,7 +326,7 @@ function flushAutoTest() {
   testDelay('全部')
 }
 async function doRefresh() {
-  const s = await call('state'); running.value = s.running; coreRunning.value = !!s.coreRunning; coreStartedAt.value = s.coreStartedAt || 0; nowTick.value = Date.now(); mode.value = s.mode; sub.value = s.subscription; const subsSig = JSON.stringify(s.subscriptions || []); if (subsSig !== lastSubsSig) { lastSubsSig = subsSig; subs.value = s.subscriptions || []; loadSubUrls() } currentSubId.value = s.currentSubId; port.value = s.port; autostart.value = s.autostart; tun.value = !!s.tun; forcedApps.value = s.forcedProxyApps || []; dnsOverride.value=s.dnsOverride||''; ipv6.value=!!s.ipv6; allowLan.value=!!s.allowLan; paths.value=s.paths||null; if (s.traffic) trafficStats.value = s.traffic
+  const s = await call('state'); running.value = s.running; proxyOther.value = s.systemProxyOwner === 'other' ? (s.systemProxyOther || '') : ''; coreRunning.value = !!s.coreRunning; coreStartedAt.value = s.coreStartedAt || 0; nowTick.value = Date.now(); mode.value = s.mode; sub.value = s.subscription; const subsSig = JSON.stringify(s.subscriptions || []); if (subsSig !== lastSubsSig) { lastSubsSig = subsSig; subs.value = s.subscriptions || []; loadSubUrls() } currentSubId.value = s.currentSubId; port.value = s.port; autostart.value = s.autostart; tun.value = !!s.tun; forcedApps.value = s.forcedProxyApps || []; dnsOverride.value=s.dnsOverride||''; ipv6.value=!!s.ipv6; allowLan.value=!!s.allowLan; paths.value=s.paths||null; if (s.traffic) trafficStats.value = s.traffic
   const proxyOn = !!(running.value || tun.value)
   if (lastProxyOn !== proxyOn) { const first = lastProxyOn === null; lastProxyOn = proxyOn; testedNodes.value = new Set(); if (proxyOn) autoTestPending = true; else autoTestPending = false; if (first && !proxyOn) autoTestPending = false }
   if (!version.value || version.value.includes('启动中')) version.value = (await call('version')).version || ''; logLevel.value = s.logLevel || 'warning' // 内核版本定下来后不再每 3 秒问一遍
@@ -355,7 +356,7 @@ async function doRefresh() {
   maybeAutoSwitch() // 延迟数据更新后才判定：美国 ≤300 不动、>300/连不通才换、香港兜底
   flushAutoTest() // 刚开代理/TUN：自动测全部节点（busy 时等开关操作结束再测，见 toggle/toggleTun）
 }
-async function toggle() { if (busy.value) return; if (!running.value && !subs.value.length) { msg.value=''; err.value='没有订阅，不能打开系统代理：先到「订阅」页导入订阅链接（错误已记入日志）'; page.value='sub'; return } busy.value = true; msg.value = ''; toggleError.value=''; const closing = running.value; try { await call('toggle', !closing); await refresh() } catch(e) { msg.value=''; const m=String(e?.message||e); toggleError.value=(closing?'关闭':'打开')+'失败：'+m+(closing?'（详情记入 error.log）':'（系统代理已回滚未指向本软件，网络不受影响；详情记入 error.log）') } finally { busy.value = false; flushAutoTest() } }
+async function toggle() { if (busy.value) return; if (!running.value && !subs.value.length) { msg.value=''; err.value='没有订阅，不能打开系统代理：先到「订阅」页导入订阅链接（错误已记入日志）'; page.value='sub'; return } busy.value = true; msg.value = ''; toggleError.value=''; const closing = running.value; try { await call('toggle', !closing); await refresh() } catch(e) { msg.value=''; const m=String(e?.message||e); toggleError.value=(closing?'关闭':'打开')+'失败：'+m+(closing?'（详情记入 error.log）':'（系统代理未指向本软件、网络不受影响；详情记入 error.log）') } finally { busy.value = false; flushAutoTest() } }
 // TUN 直接开关不弹确认框（2026-12-22 用户要求）；首次装特权助手仍需系统管理员密码框，那是系统框不是应用弹框
 async function toggleTun() { if (busy.value) return; busy.value = true; msg.value = ''; toggleError.value=''; try { await call('tun', !tun.value); await refresh() } catch(e) { toggleError.value='TUN 操作失败：'+String(e?.message||e)+'（详情记入 error.log）'; await refresh().catch(()=>{}) } busy.value = false; flushAutoTest() }
 // 无感切换：先预热新节点（delay 拨号建连+DNS），再只改选择器指向；不关现有连接、不重启内核、不动系统代理。
