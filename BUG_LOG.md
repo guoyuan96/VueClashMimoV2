@@ -328,7 +328,32 @@
 - 真机点测（12-24 00:12 新包，App 50134 / root 内核 50197）：启动即「内核已以管理员权限常驻启动」「内核已启动（系统代理未开、TUN未开）」；点系统代理弹冲突确认框（7897 Clash Verge 活端口）→ 点确定接管，Wi-Fi 三项均指向 127.0.0.1:45617，curl 经 45617→204、直连百度 200；点 TUN 开无弹框，日志「TUN 已接管数据包：虚拟网卡 utun7 已创建，分流路由走 utun7（热重载，内核未重启）」，ifconfig 见 198.19.0.1、netstat 14 条 utun 路由；点 TUN 关日志「TUN 已关闭（热重载，内核常驻未杀…）」，utun/路由清零、内核 pid 不变、经 45617 仍 200/204；再点系统代理关，UI 变 off、核心保持运行、直连正常（OS 随后被外部 Clash Verge 重新设回 7897 是其自身行为，非本应用还原）；SIGTERM 退出清理日志与进程消失验证通过。
 - 测试：`npm test` 42/42（新增助手版本兼容断言）、`cargo test --offline` 17/17（新增订阅脏规则/热更新限行单测）、`npx tauri build --bundles app` 成功；renderer-dist 已同步，桌面 .app 已替换。
 
+## 2026-12-24 核心三件事独立 + 多网卡主用服务判定（#系统代理 #TUN #内核 #看门狗 #热重载 #查IP #真机点测）
+
+- 内核生命周期：只跟 App 启动/退出绑定（有订阅启动即 root 常驻、Cmd+Q/SIGTERM 退出清理停内核）。修复启动/退出竞态：`start_core`/`claim_start`/`start_core_inner` 均检查 `quitting`，root 路径拿到 pid 后若正在退出立刻 `sudo -n helper stop`，普通路径立即 kill+wait，`start_core` 返回后若 quitting 再 `stop_core`，避免退出瞬间留下孤儿内核。
+- 热重载保留所选节点：mihomo `PUT /configs?force=true` 热重载后 Selector 会回到配置里第一个成员。新增/重写 `apply_selection`：按 `state.selectedGroup/selectedNode` 先 `PUT /proxies/GLOBAL {"name":"PROXY"}`，校验成员存在（`member(&grp,&node)`）再 `PUT /proxies/PROXY`，Selector 分组再 `PUT /proxies/{grp}`；`reload_config_tx` 成功与回滚、`mode` 切换、TUN 热重载后都调用；`select-proxy` 把全球智能/香港智能/AI专用 分组内切节点也落盘 `selectedGroup/selectedNode`，解决“代理开着却悄悄走别的节点/热重载后无网/查 IP 与所选节点不一致”。
+- 查 IP 与接管验证同路径：删除 `ip-check` 专用 listener 与 `ip_check_port`（`Shared`/`infra_config`/`build_config`/`start_core_inner` 全清），`proxy_info` 与 `verify_current_node_or_switch` 均改走系统代理同一 mixed 端口（`state_port(shared)`）：规则/全局=所选节点出口，直连=本地出口，与系统代理实际流量完全一致。
+- 系统代理打开不再弹冲突确认框：`start_all` 删除 `CONFLICT:` 拦截/`force`/让出逻辑，检测到其他代理软件（如 Clash Verge 7897）只记日志“系统代理原指向其他代理软件（…），本软件直接接管为 127.0.0.1:…（端口互不冲突，不依赖/不影响其他软件）”后直接接管；前端删除 `ConfirmDialog` 引用/`confirmBox`/`askConfirm`/`toggle-force`，`toggle()` 直接调用；`dispatch` 日志过滤去掉 `CONFLICT:` 豁免。关闭只关指向本软件端口的 (服务,协议)，不还原旧快照。
+- **多网卡主用服务判定（12-24 02:18 真机根因）**：本机有 3 个网络服务（10G网线 en0 / Thunderbolt Bridge bridge0 / Wi-Fi en1）。Clash Verge guard 只改写主用服务 Wi-Fi 的代理为 7897，而 10G/Thunderbolt 仍指向 45617；旧判定“任一服务指向本软件就算开着”被非主用服务骗过 → 看门狗永不重新接管、界面显示已连接，实际流量走 7897/被关闭，查 IP 与系统代理出口不一致。新增：
+  - `active_service_name()`：`/sbin/route -n get default` 取默认出口网卡 → `networksetup -listnetworkserviceorder` 的 `Device:` 映射服务名；TUN/VPN 默认路由为 utun/lo 时退回按服务顺序找第一块 `ifconfig` up 且有 inet 的物理网卡；5 秒缓存。
+  - `system_proxy_states_raw` 每个服务带 `active` 字段；`ProxyOwner{Ours,Off,Other(desc)}` + `proxy_owner/proxy_is_ours`：主用服务启用的协议全部指向本软件才算 Ours；指向别的端口（7897 等，不论对方是否存活）是 Other 不是 Off；主用服务一个代理都没开是 Off；无主用信息时退化为任一服务判定。
+  - `state` 接口 `systemProxyOn`、启动恢复 `ours`、关闭/回滚判定统一按主用服务（`proxy_is_ours`；关闭/回滚仍用 `states_any_ours` 把所有指向本软件的残留关干净）。
+- 看门狗重写：5 秒全量扫描 → 2 秒一轮、`active_proxy_state_raw()` 只读主用服务 3 个代理（约 50ms）；`desired_proxy=true` 期间主用服务被其他软件改走或被关闭/清空，一律 `set_system_proxy(true)` 重新接管回本软件端口（不弹框、不让出、不改/不停对方软件与内核；日志 30 秒节流）；流量整点结算仍 5 秒一次。模拟改 Wi-Fi 为 7897 后 0.73 秒恢复 45617；Verge guard 运行期间约 60 秒改写一次、V2 2 秒内恢复。
+- `set_system_proxy` 优化：开启只写“和本软件端口不一致”的 (服务,协议)（旧实现每次全服务 21 次 networksetup 重写，真机重接管耗时十几秒、给对方 guard 大窗口），写完 `system_proxy_states_fresh` 回读，若被插队改走立刻补写，最多 4 轮仍不对才报错；关闭后回读确认无指向本软件的残留（被改回/权限不足报错）。
+- 测试：`npm test` 44/44（改写测试 12 旧“同步为关闭、不抢回”断言；新增测试 44 锁主用服务判定/看门狗 2 秒重读/差异写回读补写）；`cargo test` 17/17；`npx tauri build --bundles app` 成功（81.68 MiB，二进制 md5 `0d6f9890381e8687bb5ff50b02c69228`）。
+- 真机点测（12-24 02:34 新包，App pid 87168 / root 内核 87223，期间 Clash Verge 运行占 7897）：
+  - 启动：`内核已以管理员权限常驻启动 pid=87223`、`内核已启动（内核常驻，系统代理未开、TUN未开）`，无弹框。
+  - 点系统代理（Wi-Fi 正指向 7897）：无确认框，日志直接接管 45617 + 接管前验证出口 IP `142.0.138.58`（[Ghepler] 美国硅谷6）；三服务均 45617，scutil 45617，google 204 / baidu 200，`proxy-info` 142.0.138.58 与所选节点一致。
+  - 看门狗：手工把 Wi-Fi 改 7897（10G/Thunderbolt 仍 45617），0.73 秒内被拉回 45617，日志“系统代理被外部改走（127.0.0.1:7897（Web）），已按开关状态重新接管回 127.0.0.1:45617”；Verge guard 周期改写时同样 2 秒内恢复。
+  - 三模式：规则=142.0.138.58（美国硅谷6）、全局=142.0.138.58、直连=113.201.51.116（本地联通），`proxy-info` 与系统代理出口一致，内核 pid 全程不变。
+  - TUN：系统代理开/关两种状态下点 TUN 开/关均无弹框；开=utun7+分流路由走 utun7、热重载内核未重启、TUN 数据出口 142.0.138.58、系统代理状态不变；关=utun7 撤销、系统代理仍开且经 45617 google 204/baidu 200；内核 pid 81149 全程未变（实测轮次）。
+  - 关系统代理：仅关闭指向 45617 的协议（三服务），内核常驻不杀，直连百度 200；Wi-Fi 随后被 Verge guard 写回 7897 属对方行为与本软件无关。
+  - SIGTERM：1 秒内 App 与内核退出，日志“收到退出信号（SIGTERM/SIGINT）…”，V2 无代理残留。
+  - 探针注入已清理：数据目录 `renderer-dist/` 为干净构建（无 probe.js）。
+- 备注：02:27 桌面 `VueClashMimoV2.app` 被外部移走（Desktop 目录 mtime 02:27:16）导致进程被结束，系统代理残留死端口 45617；重新部署后启动即识别主用服务指向本软件并拉起内核恢复。App 被强杀/崩溃不会走 cleanup，会残留 OS 代理，下次启动自愈；正常退出（Cmd+Q/SIGTERM）清理干净。
+
 ## 更新日志
+- 2026-12-24 核心三件事与多网卡修复：热重载后 apply_selection 保留所选节点/智能分组切节点落盘；查 IP 与接管验证改走系统代理同一 mixed 端口并移除 ip-check；系统代理打开直接接管无确认框（删 ConfirmDialog/toggle-force/CONFLICT）；新增主用网络服务判定（active_service_name/ProxyOwner），看门狗 2 秒只读主用服务、被改走/关闭即重新接管；set_system_proxy 差异写+回读补写 4 轮；启动/退出竞态防孤儿内核；真机点测系统代理/三模式/TUN/退出全通过（单测 44/44、cargo 17/17）。
 - 2026-12-23 全量扫描修复：state 原子写、订阅脏规则跳过、sidecar 空行不断流、自动拉起退避、只关指向本软件代理、退出并行清理、V1 种子热重载、内核配置保护、热更新限流+单实例 nonce、core_running 免 fork、前端业务错误不弹框、最小窗两列；TUN 助手 v3 硬化并兼容老 v1/v2 免密；真机点测系统代理/TUN/联网/退出通过（单测 42/42、cargo 17/17）。
 - 2026-12-22 TUN/系统代理/内核/退出修复：TUN 失败只回滚不杀内核不动系统代理、关 TUN 确认 utun/分流路由撤掉、TUN 全程无弹框；失效本机代理端口不算冲突、关闭不还原旧快照；cleanup 8 秒；SIGTERM/SIGINT/SIGHUP 兜底清理；真机点测通过（单测 41/41、cargo 15/15）。
 - 2026-12-22 代码扫描修复：终端环境变量清理 panic 修复、state.json 损坏备份提示、配置临时文件并发唯一化与原子回滚、自动切节点守卫复位、热更新路径防符号链接越界与根路径修复、子进程回收。

@@ -15,10 +15,10 @@ Tauri 2 + Rust + Vue 3 重做版。界面与 Electron 版（VueClashMimo）完�
 - 多订阅共存、右键菜单、订阅分行卡片（来自/更新时间/已使用总量/到期时间）。
 - 全球智能粘性切换：美国节点 ≤300ms 不动，>300ms/连不通才换（优先美国，美国全挂换香港），
   香港时美国 ≤200ms 才切回；手动选的节点永不自动动。
-- 代理 IP 在切换节点/手动刷新时查（内核常驻时系统代理/TUN 关着也能经 ip-check 专用入口查当前节点出口），IPv4 + 城市/国家中英 + 服务商；查询失败原因显示在 IP 卡里（不弹框），15 秒后自动重试，不再一直空白。
+- 代理 IP 在切换节点/手动刷新时查（内核常驻时系统代理/TUN 关着也能经系统代理同一 mixed 端口查当前出口：规则/全局=所选节点，直连=本地出口），IPv4 + 城市/国家中英 + 服务商；查询失败原因显示在 IP 卡里（不弹框），15 秒后自动重试，不再一直空白。
 - 下载流量统计：今日/昨日/本小时/内核累计，波形带速度刻度，每小时追加 traffic.log，
   凌晨汇总昨日全天；打开日志可修改保存（行号+高亮）。
-- 系统代理冲突检测与接管确认、5 秒看门狗、终端环境变量注入（只把本机真在监听、且不是本软件的代理端口算冲突；别的软件退出留下的失效 127.0.0.1:7897 不算冲突，V2 直接接管）；关闭系统代理只关闭指向本软件的代理，不还原旧的失效快照。
+- 系统代理直接接管（无冲突确认弹框）：点开即把主用网络服务的 Web/Secure/SOCKS 指向本软件 mixed 端口（与其他代理软件端口独立不冲突，不改/不停对方软件）；看门狗每 2 秒只读主用服务，发现被其他软件（如 Clash Verge 的 7897）改走或被关闭，只要开关仍为开就立刻重新接管回本软件端口；关闭只关闭指向本软件的代理 (服务,协议)，不还原旧的失效快照。支持终端环境变量注入。
 - TUN 临时接管学规则：期间记录 WhatsApp/Gemini 等应用访问的国外域名，自动写 PROCESS-NAME＋域名强制代理规则并生效；关 TUN 先学完最后一波连接，再热重载撤掉虚拟网卡/分流路由（内核常驻未杀、系统代理原样不动、学到的规则保留生效）。
 - 延迟浅色配色、Timeout/>500ms 节点隐藏、手动全部测试临时显示。
 - 点 X 收起动画后隐藏（内核常驻），点 Dock 恢复；打开 App 即启动内核，退出 App（Cmd+Q 或 SIGTERM/SIGINT）清理：关闭指向本软件的系统代理并停内核。
@@ -26,9 +26,7 @@ Tauri 2 + Rust + Vue 3 重做版。界面与 Electron 版（VueClashMimo）完�
   独立端口组（见下），页面控件/设置/节点选择/流量账本/日志/终端注入/开机自启互不影响，
   两版内核可同时运行。唯一保留：V2 首次启动时只从 V1 复制订阅（含 URL 与已下载节点），
   之后两版订阅各自独立、互不回写（V2 删订阅不会被 V1 复活）。
-- 注意 macOS 系统代理只有一个：两版开关各自独立，但系统代理只能指向一版；
-  V2 开会接管（有冲突确认），被 V1 接管时 V2 看门狗不抢回，只在系统代理被关掉时恢复自己的。
-  TUN 同理只能一版开。
+- 注意 macOS 系统代理只有一个：两版开关各自独立，但系统代理只能指向一版；V2 开关打开期间被其他代理软件（V1/Clash Verge 等）改写主用服务的系统代理时，V2 看门狗会按开关状态重新接管回自己的端口（2 秒内，不弹框）。TUN 与系统代理互不联动，内核常驻不因开关被杀。
 
 ## 开发与打包（Mac）
 
@@ -44,7 +42,7 @@ command -v cargo >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.r
 
 ## 目录结构
 
-- `src/App.vue` 界面（与 V1 同一份，仅桥接适配：日志读取/关闭动画/接管确认/剪贴板读）。
+- `src/App.vue` 界面（与 V1 同一份，仅桥接适配：日志读取/关闭动画/剪贴板读；系统代理与 TUN 两个开关均无确认弹框）。
 - `src/main.js` Tauri 桥接：`window.api.invoke/on` → Rust `bridge(channel, arg)` 单命令分发。
 - `src-tauri/src/app.rs` Rust 后端全部逻辑（订阅/配置生成/内核进程/系统代理/流量/测速）。
 - `src-tauri/tauri.conf.json` 窗口 1120×740、最小 960×640、内核与 geo 作为 resources 打包。
@@ -62,7 +60,7 @@ command -v cargo >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.r
 - 2026-12-21：V2 首版。Electron 后端 1434 行 main.js 全量移植 Rust（app.rs 约 2900 行含测试），
   界面原样复用；traffic.log 改走 Rust 读写（WebView 不能 fetch file://），
   关闭动画由 Rust 拦截 close 事件通知界面播放后 hide，
-  系统代理冲突/TUN 说明改界面 confirm，剪贴板读写走 pbcopy/pbpaste。
+  两个开关均无应用内确认框（TUN 直接开/关；系统代理直接接管，不弹窗、不让出），剪贴板读写走 pbcopy/pbpaste。
 - 2026-12-21：修复真机首次打包编译失败（Arc 被 move 进窗口事件闭包后又在 run
   闭包使用，E0382），给 run 闭包单独 clone 一份 shared；清掉 4 个 warning。
   VM 已用 `cargo check --target aarch64-apple-darwin --all-targets` 复现并验证
@@ -146,7 +144,7 @@ V2 独立：工程 ~/Desktop/VueClashMimoV2、数据 ~/Library/Application Suppo
 
 - 2026-12-21 GitHub 完整入库：二进制资产（brand-v2.png, src/cat.png, src-tauri/icons/32x32.png, src-tauri/icons/64x64.png, src-tauri/icons/128x128.png, src-tauri/icons/128x128@2x.png, src-tauri/icons/icon.png, src-tauri/icons/icon.icns, src-tauri/icons/icon.ico）以 base64 文本存 `assets/*.b64`，`node scripts/restore-assets.mjs` 还原并校验 sha256；`npm run pack` 自动先还原。fresh clone 可直接打包。
 
-- TUN/接管确认使用应用内弹框（Tauri 的 window.confirm 不弹框）；点 TUN 后 core.log 应出现「TUN 开关请求：开启」，随后弹管理员授权。复测前先关 Clash Verge，避免抢系统代理/DNS。
+- 两个开关均无确认弹框：点 TUN 后 core.log 出现「TUN 开关请求：开启」，热重载后出现「TUN 已接管数据包：虚拟网卡 utunN 已创建…」；点系统代理出现「系统代理原指向其他代理软件（…），本软件直接接管为 127.0.0.1:45617」或「接管前验证：…真通」。首次安装特权助手仍需输一次系统管理员密码（系统框），之后零密码。Clash Verge 运行中占 7897 不影响本软件（端口独立）；它改写 Wi-Fi 时看门狗 2 秒内重新接管并记「系统代理被外部改走…已按开关状态重新接管回」。
 
 - 2026-12-21 TUN 提权启动不用 nohup（无终端会退出），改 perl setsid 脱离会话；内核启动互斥，防轮询与 TUN 通道并发双启动。
 
@@ -189,3 +187,11 @@ V2 独立：工程 ~/Desktop/VueClashMimoV2、数据 ~/Library/Application Suppo
 - 2026-12-22 TUN 接管验证再修（看 error.log 最新错误）：12:14 真机 TUN 已接管（utun7 分流路由+198.19.0.1 流量进内核）仍被判失败回滚。根因 route-exclude-address 排除 127/8 时 mihomo 把分流路由拆成 1、2/7、4/6、8/5、16/4、32/3、64/2、128.0/1 多条，只认 0/1+128.0/1 两条验不过。判定改按走 utun 路由覆盖地址空间 >=90%（真机约 99.6%），并查 route get 8.8.8.8 界面；失败日志带 12 行路由证据。Rust 改动需打包。同期日志：查 IP 502 触发自动换到美国硅谷8 后 12:14:50 查到出口 IP，系统代理接管前真流量验证通过——那两项已通。
 
 - 2026-12-23 全量扫描修复落地：state.json 原子写+备份恢复；订阅脏规则跳过（不再让 mihomo -t 整份失败）；sidecar 日志空行不再断流；自动拉起内核指数退避（永久失败 5 分钟重试）；关闭系统代理只关指向本软件端口的服务/协议；退出并行关代理+停内核；V1 种子下载后热重载；内核配置禁改控制口/listeners/tun.enable；热更新服务限流限行、单实例握手 nonce；core_running 用 libc::kill 免 fork；前端业务错误不弹全局框；最小窗 880×600 保持首页两列。TUN 特权助手新装用 v3 硬化解，老机器 v1/v2 助手继续免密沿用不强制升级弹框。真机点测系统代理接管/关闭、TUN 开/关与 utun 路由、退出清理均通过（单测 42/42、cargo 17/17）。
+
+- 2026-12-24 核心三件事（系统代理 / TUN / 内核）独立 + 多网卡主用服务判定：
+  ① 内核只跟 App 启动/退出绑定（启动即 root 常驻、退出清理），启动/退出竞态加 `quitting` 检查防孤儿内核；系统代理与 TUN 开关互不调用/互不改状态（系统代理开/关不碰 tun，TUN 开/关不碰系统代理，都不杀内核）。
+  ② 热重载保留所选节点：每次配置热重载/切模式后 `apply_selection` 重新落 GLOBAL→PROXY→分组所选节点，智能分组内切节点也落盘 `selectedGroup/selectedNode`。
+  ③ 查 IP 与接管前验证改走系统代理同一 mixed 端口（规则/全局=所选节点，直连=本地出口），移除 ip-check 专用 listener。
+  ④ 系统代理打开直接接管，无冲突确认弹框（删 ConfirmDialog/toggle-force/CONFLICT 前缀），关闭只关本软件端口。
+  ⑤ 多网卡主用服务判定：`active_service_name`（默认路由网卡→服务名）+ `ProxyOwner`，`state.systemProxyOn`/启动恢复/看门狗都只认主用服务，修复“非主用服务仍指 45617 导致 Wi-Fi 被改 7897 仍显示已连接、实际出口与节点不一致”。
+  ⑥ 看门狗 2 秒只读主用服务，`desired_proxy=true` 期间被其他软件（Clash Verge 等）改走或关闭都重新接管回本软件端口（日志 30 秒节流），`set_system_proxy` 只写差异协议并回读补写最多 4 轮。真机点测（App 87168 / 内核 87223）：点系统代理无弹框直通 142.0.138.58、模拟改 Wi-Fi 7897 后 0.73 秒恢复 45617、三模式出口与 `proxy-info` 一致、TUN 开/关无弹框且内核 pid 不变/系统代理不受影响、SIGTERM 退出清理干净（单测 44/44、cargo 17/17）。

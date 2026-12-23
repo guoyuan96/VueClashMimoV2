@@ -121,12 +121,15 @@ test('开代理内核启动失败: 重试一次+回滚系统代理+开关下方�
   assert.match(vue, /toggleError/)
   assert.match(vue, /系统代理已回滚未指向本软件/)
 })
-test('TUN不弹框直接开关；接管确认用应用内弹框，禁止 window.confirm/alert（Tauri 不弹框）', () => {
+test('TUN/系统代理开关均不弹确认框（打开系统代理直接接管，禁止 window.confirm/alert）', () => {
   const vue = read('../src/App.vue')
   assert.doesNotMatch(vue, /window\.confirm\(/)
   assert.doesNotMatch(vue, /window\.alert\(/)
-  assert.match(vue, /askConfirm/)
-  assert.match(vue, /confirm-mask/)
+  // 2026-12-24：系统代理与 Clash Verge 解耦，不再有冲突确认弹框/askConfirm/接管 force
+  assert.doesNotMatch(vue, /askConfirm/)
+  const toggleFn = vue.slice(vue.indexOf('async function toggle()'), vue.indexOf('// TUN 直接开关'))
+  assert.doesNotMatch(toggleFn, /CONFLICT|askConfirm|toggle-force/)
+  assert.match(toggleFn, /call\('toggle', !closing\)/)
   const tunFn = vue.slice(vue.indexOf('async function toggleTun'), vue.indexOf('// 无感切换'))
   assert.doesNotMatch(tunFn, /askConfirm/, 'TUN 开关不得弹确认框')
   assert.match(tunFn, /call\('tun', !tun\.value\)/)
@@ -235,8 +238,9 @@ test('退出兜底: SIGTERM/SIGINT 也清理系统代理与内核；接管确认
   assert.match(rs, /cleanup\(&shared\);\s*\n\s*std::process::exit\(0\)/)
   assert.match(read('../src-tauri/Cargo.toml'), /^libc = "0\.2"$/m)
   const vue = read('../src/App.vue')
-  assert.match(vue, /只关闭指向本软件的代理，不还原旧设置/)
-  assert.doesNotMatch(vue, /关闭本软件时还原原设置/)
+  assert.doesNotMatch(vue, /还原原设置|还原旧设置/)
+  assert.match(vue, /系统代理已回滚未指向本软件/)
+  assert.match(vue, /没有订阅，不能打开系统代理/)
 })
 
 test('抄ClashVerge 6条: RunState单一事实源+配置事务+内核常驻+模块拆分+IPC类型化+点测清单', () => {
@@ -382,9 +386,10 @@ test('12:02真机四项: TUN分流路由验证/换节点落盘+root日志尾随/
   const verify = rs.slice(rs.indexOf('fn verify_current_node_or_switch'), rs.indexOf('fn start_all'))
   assert.match(verify, /query_proxy_ip_once\(ip_port\)/)
   assert.doesNotMatch(verify, /delay_one_result/)
-  // 看门狗不自动恢复被外部关闭的系统代理（CV guard 默认关）
+  // 看门狗重新接管被外部改走的系统代理（旧“同步为关闭、不抢回”已被 2026-12-24 需求取代）
   assert.doesNotMatch(rs, /系统代理被关闭，自动恢复/)
-  assert.match(rs, /系统代理已被外部关闭，V2 同步为关闭、不抢回/)
+  assert.doesNotMatch(rs, /V2 同步为关闭、不抢回/)
+  assert.match(rs, /已按开关状态重新接管回/)
   // root 内核存活真检查，不只看 pid 记录
   assert.match(rs, /Operation not permitted/)
 })
@@ -437,4 +442,83 @@ test('2026-12-23 全量扫描修复回归: 原子state/脏规则跳过/写配置
   assert.match(vue, /@media \(min-width:760px\) and \(max-width:960px\)/)
   assert.match(vue, /最小窗首页两列/)
   assert.match(vue, /\.p-home-cols\{display:grid;grid-template-columns:minmax\(0,1\.05fr\) minmax\(0,1fr\)/)
+})
+test('2026-12-24 核心三件事: 热重载保留所选节点/系统代理直接接管与IP同路径/系统代理+TUN+内核互不联动', () => {
+  const rs = read('../src-tauri/src/app.rs')
+  const vue = read('../src/App.vue')
+  // 1) 每次 PUT /configs 热重载后立刻按 state 重新落节点选择（否则 Selector 重置成第一个节点：
+  //    系统代理仍开着却走了死节点→打不开网，查 IP 与所选节点不一致；TUN 开关热重载同理）
+  assert.match(rs, /Ok\(_\) => \{ apply_selection\(shared\); Ok\(\(\)\) \}/)
+  assert.match(rs, /apply_selection\(shared\);\s*\n\s*push_log\(shared, &format!\("level=error 配置热重载失败/)
+  const apply = rs.slice(rs.indexOf('fn apply_selection'), rs.indexOf('fn port_free'))
+  assert.match(apply, /热重载后 Selector 会回到配置里的第一个成员/)
+  assert.match(apply, /PUT", "\/proxies\/GLOBAL"/)
+  assert.match(apply, /PUT", "\/proxies\/PROXY"/)
+  assert.match(apply, /member\(&grp, &node\)/)
+  assert.match(apply, /eq_ignore_ascii_case\("Selector"\)/)
+  // 智能分组内切节点落盘；切模式后重新应用 PROXY/GLOBAL 选择
+  assert.match(rs, /智能分组内切节点也要落盘/)
+  assert.match(rs, /apply_selection\(shared\); \/\/ 全局=GLOBAL→PROXY→所选节点/)
+  // 2) 查 IP 与接管前验证都走系统代理同一 mixed 端口：规则/全局=所选节点出口，直连=本地出口
+  const verify = rs.slice(rs.indexOf('fn verify_current_node_or_switch'), rs.indexOf('fn start_all'))
+  assert.match(verify, /let ip_port = state_port\(shared\) as u16;/)
+  assert.doesNotMatch(verify, /ip_check_port/)
+  const pi = rs.slice(rs.indexOf('fn proxy_info'), rs.indexOf('// ---- 硬件信息'))
+  assert.match(pi, /let port = state_port\(shared\) as u16;/)
+  assert.doesNotMatch(pi, /ip_check_port/)
+  // 3) 打开系统代理不再因 Clash Verge/其他软件占 OS 代理被 CONFLICT 拦住，直接接管；端口独立不冲突
+  const startAll = rs.slice(rs.indexOf('fn start_all'), rs.indexOf('fn monitor_tun_learn'))
+  assert.doesNotMatch(startAll, /CONFLICT:|另一个代理软件正在管网络|另一个代理软件正在管/)
+  assert.doesNotMatch(startAll, /if !force && !sibling_only/)
+  assert.match(startAll, /系统代理原指向其他代理软件/)
+  assert.match(startAll, /本软件直接接管为 127\.0\.0\.1:\{\}/)
+  assert.doesNotMatch(rs, /CONFLICT:/)
+  assert.doesNotMatch(vue, /CONFLICT:/)
+  // 4) 系统代理开关不碰 TUN 状态；TUN 分支不碰系统代理；内核生命周期只跟 App 启动/退出
+  assert.doesNotMatch(startAll, /insert\("tun"|run\.tun\s*=/)
+  const stopProxy = rs.slice(rs.indexOf('fn stop_system_proxy_only'), rs.indexOf('fn require_subscription'))
+  assert.doesNotMatch(stopProxy, /insert\("tun"|run\.tun\s*=|stop_core\(/)
+  const tunBranch = rs.slice(rs.indexOf('"tun" => {'), rs.indexOf('"mode" => {'))
+  assert.doesNotMatch(tunBranch, /set_system_proxy|start_all\(|stop_system_proxy_only|set_terminal_env/)
+  assert.match(tunBranch, /TUN 与系统代理独立/)
+  // 内核启动/停止只在 App setup/退出清理与异常自愈，不由系统代理或 TUN 开关触发（首次装助手升级 root 内核除外）
+  const cleanup = rs.slice(rs.indexOf('fn cleanup(shared:'))
+  assert.match(cleanup, /stop_core\(&shared3\)/)
+  assert.match(rs, /run\.should_resident\(has_sub, quitting\)/)
+  // 前端两个开关各自发自己的通道，互不调用
+  const toggleFn = vue.slice(vue.indexOf('async function toggle()'), vue.indexOf('// TUN 直接开关'))
+  assert.doesNotMatch(toggleFn, /toggleTun|'tun'/)
+  const tunFn = vue.slice(vue.indexOf('async function toggleTun'), vue.indexOf('// 无感切换'))
+  assert.doesNotMatch(tunFn, /call\('toggle'|'toggle'|set_system_proxy/)
+})
+test('2026-12-24 多网卡主用服务判定: 系统代理只认主用服务/看门狗2秒重读并重新接管/差异写回读补写', () => {
+  const rs = read('../src-tauri/src/app.rs')
+  // 主用服务：route get default 网卡 → networksetup -listnetworkserviceorder 的 Device 映射
+  assert.match(rs, /fn active_service_name\(\) -> Option<String>/)
+  assert.match(rs, /"\/sbin\/route", &\["-n", "get", "default"\]/)
+  assert.match(rs, /"-listnetworkserviceorder"/)
+  assert.match(rs, /"active": is_act/)
+  assert.match(rs, /fn active_proxy_state_raw\(\) -> Value/)
+  // 归属判定：主用服务启用的协议全指向本软件才算 Ours；指向别的端口是 Other 不是 Off
+  assert.match(rs, /enum ProxyOwner \{ Ours, Off, Other\(String\) \}/)
+  assert.match(rs, /fn proxy_owner\(states: &Value, port: u64\) -> ProxyOwner/)
+  assert.match(rs, /fn proxy_is_ours\(states: &Value, port: u64\) -> bool/)
+  assert.match(rs, /非主用服务（仍指向 45617）/)
+  // 看门狗：2 秒一轮、只读主用服务、被改走或被关闭都重新接管（不再把 desired_proxy 改回 false）
+  const wd = rs.slice(rs.indexOf('fn watchdog_loop'), rs.indexOf('// ---- 订阅下载'))
+  assert.match(wd, /Duration::from_secs\(2\)/)
+  assert.match(wd, /active_proxy_state_raw\(\)/)
+  assert.match(wd, /ProxyOwner::Off => "主用服务系统代理被关闭\/清空"/)
+  assert.match(wd, /match set_system_proxy\(&shared, true\)/)
+  assert.doesNotMatch(wd, /desired_proxy = false/)
+  assert.match(wd, /已按开关状态重新接管回 127\.0\.0\.1:\{\}/)
+  // set_system_proxy：只写与本软件端口不一致的协议 + 回读补写最多 4 轮；关闭后回读确认无本软件残留
+  const ssp = rs.slice(rs.indexOf('fn set_system_proxy('), rs.indexOf("const MARK: &str"))
+  assert.match(ssp, /for attempt in 0\.\.4/)
+  assert.match(ssp, /let ok_now = st\.get\(kind\)/)
+  assert.match(ssp, /if proxy_is_ours\(&after, port\)/)
+  assert.match(ssp, /if states_any_ours\(&states, port\)/)
+  // 界面 state 与启动恢复都按主用服务判定
+  assert.match(rs, /let system_on = proxy_is_ours\(&states, port\)/)
+  assert.match(rs, /let ours = proxy_is_ours\(&states, port\); \/\/ 只看主用服务/)
 })

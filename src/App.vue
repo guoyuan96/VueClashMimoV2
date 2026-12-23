@@ -1,6 +1,5 @@
 <template>
 <div class="layout p-layout" :class="{closing:closingWindow}">
-  <ConfirmDialog v-model:confirm-box="confirmBox"/>
   <div class="p-shell">
   <aside class="p-aside">
     <div class="p-brand"><span class="p-brand-icon" aria-hidden="true"><img :src="catIcon" alt=""/></span><span class="p-brand-text"><b>ClashMimoV2</b></span></div>
@@ -77,7 +76,6 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import catIcon from './cat.png'
 import Icon from './components/Icon.vue'
-import ConfirmDialog from './components/ConfirmDialog.vue'
 import HomePage from './components/HomePage.vue'
 import NodesPage from './components/NodesPage.vue'
 import SubscriptionsPage from './components/SubscriptionsPage.vue'
@@ -103,8 +101,7 @@ const modeTiles = [['rule','规则'],['global','全局'],['direct','直连']]
 const modeList = [['rule','规则'],['global','全局'],['direct','直连']]
 const subUrls = ref({})
 const page = ref('home'), running = ref(false), coreRunning = ref(false), coreStartedAt = ref(0), nowTick = ref(Date.now()), busy = ref(false), switching = ref(false), closingWindow = ref(false)
-const msg = ref(''), err = ref(''), toggleError = ref(''), confirmBox = ref(null)
-const askConfirm = text => new Promise(resolve => { confirmBox.value = { text, resolve } }) // Tauri WKWebView 的 window.confirm 不弹框直接返回 false，系统代理接管确认必须用应用内弹框（TUN 不弹框直接开关） // 开关失败专用可见提示：显示在系统代理/TUN 开关下方，成功或再点即清
+const msg = ref(''), err = ref(''), toggleError = ref('') // 开关失败专用可见提示：显示在系统代理/TUN 开关下方，成功或再点即清
 // 红色错误提示框已删除：所有 err 只写 error.log（后端 pushLog level=error 追加），界面不显示、不闪
 let lastErrLogged='', lastErrLoggedAt=0
 function logErr(v){ const m=String(v||'').trim(); if(!m||(m===lastErrLogged&&Date.now()-lastErrLoggedAt<60000))return; lastErrLogged=m; lastErrLoggedAt=Date.now(); try{ apiInvoke('client-error', m).catch(()=>{}) }catch{} }
@@ -358,7 +355,7 @@ async function doRefresh() {
   maybeAutoSwitch() // 延迟数据更新后才判定：美国 ≤300 不动、>300/连不通才换、香港兜底
   flushAutoTest() // 刚开代理/TUN：自动测全部节点（busy 时等开关操作结束再测，见 toggle/toggleTun）
 }
-async function toggle() { if (busy.value) return; if (!running.value && !subs.value.length) { msg.value=''; err.value='没有订阅，不能打开系统代理：先到「订阅」页导入订阅链接（错误已记入日志）'; page.value='sub'; return } busy.value = true; msg.value = ''; toggleError.value=''; try { await call('toggle', !running.value); await refresh() } catch(e) { msg.value=''; const m=String(e?.message||e); if(!m.startsWith('CONFLICT:')) toggleError.value='打开失败：'+m+'（系统代理已回滚未指向本软件，网络不受影响；详情记入 error.log）'; if (m.startsWith('CONFLICT:')) { err.value=''; if (await askConfirm(m.slice(9)+'\n\n点「确定」接管系统代理（关闭本软件时只关闭指向本软件的代理，不还原旧设置），点「取消」先关掉另一个代理软件。')) { try { await call('toggle-force', true) } catch(e2) { toggleError.value='接管失败：'+String(e2?.message||e2)+'（详情记入 error.log）' } } } await refresh().catch(()=>{}) } busy.value = false; flushAutoTest() }
+async function toggle() { if (busy.value) return; if (!running.value && !subs.value.length) { msg.value=''; err.value='没有订阅，不能打开系统代理：先到「订阅」页导入订阅链接（错误已记入日志）'; page.value='sub'; return } busy.value = true; msg.value = ''; toggleError.value=''; const closing = running.value; try { await call('toggle', !closing); await refresh() } catch(e) { msg.value=''; const m=String(e?.message||e); toggleError.value=(closing?'关闭':'打开')+'失败：'+m+(closing?'（详情记入 error.log）':'（系统代理已回滚未指向本软件，网络不受影响；详情记入 error.log）') } finally { busy.value = false; flushAutoTest() } }
 // TUN 直接开关不弹确认框（2026-12-22 用户要求）；首次装特权助手仍需系统管理员密码框，那是系统框不是应用弹框
 async function toggleTun() { if (busy.value) return; busy.value = true; msg.value = ''; toggleError.value=''; try { await call('tun', !tun.value); await refresh() } catch(e) { toggleError.value='TUN 操作失败：'+String(e?.message||e)+'（详情记入 error.log）'; await refresh().catch(()=>{}) } busy.value = false; flushAutoTest() }
 // 无感切换：先预热新节点（delay 拨号建连+DNS），再只改选择器指向；不关现有连接、不重启内核、不动系统代理。
