@@ -3,8 +3,19 @@
 // 永不直接覆写 config.yaml：校验不过/重载失败时旧配置原样还在，内核继续跑旧的。
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static TX_LOCK: Mutex<()> = Mutex::new(());
+
+/// 整个配置事务（生成→校验→备份→替换→热重载/回滚）必须串行：
+/// 否则两个线程共用 config.yaml.bak 会互相覆盖快照，出现备份与当前配置版本错配。
+pub struct TxGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+pub fn lock_tx() -> TxGuard {
+    TxGuard { _guard: TX_LOCK.lock().unwrap_or_else(|e| e.into_inner()) }
+}
 
 /// 内容指纹（FNV-1a）：校验缓存用，配置没变不重跑 mihomo -t。
 pub fn fingerprint(text: &str) -> u64 {
@@ -90,6 +101,29 @@ mod tests {
         assert_ne!(fingerprint("a"), fingerprint("b"));
         assert_eq!(fingerprint("a"), fingerprint("a"));
         assert_eq!(tail_lines("l1\nl2\nl3\n", 2), "l2；l3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn tx_serialized_under_concurrency() {
+        let dir = std::env::temp_dir().join(format!("v2-cfgtx-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.yaml"), "old: 1\n").unwrap();
+        let handles: Vec<_> = (0..4).map(|i| {
+            let d = dir.clone();
+            std::thread::spawn(move || {
+                let _tx = lock_tx();
+                let tmp = tmp_path(&d);
+                std::fs::write(&tmp, format!("new: {}\n", i)).unwrap();
+                commit_atomic(&d, &tmp).unwrap();
+            })
+        }).collect();
+        for h in handles { h.join().unwrap(); }
+        let cur = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
+        let bak = std::fs::read_to_string(dir.join("config.yaml.bak")).unwrap();
+        // 串行事务：最终配置与备份都必须是完整版本，不是半截/混合内容
+        assert!(cur.starts_with("new: ") && cur.ends_with('\n'));
+        assert!(bak == "old: 1\n" || (bak.starts_with("new: ") && bak.ends_with('\n')));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

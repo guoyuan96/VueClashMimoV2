@@ -8,6 +8,12 @@
             <div class="setting-row"><span>系统代理</span><button class="switch" :class="{on:running,pending:busy}" @click="toggle"><i></i></button></div>
             <div class="setting-row"><span>TUN 模式</span><button class="switch" :class="{on:tun,pending:busy}" @click="toggleTun"><i></i></button></div>
             <p v-if="toggleError" class="toggle-error">{{ toggleError }}</p>
+            <div class="setting-row clickable" @click="scanLeftovers"><span>旧版代理残留诊断（只读扫描）</span><span class="chev">仅诊断，不自动清理 <Icon name="chevRight"/></span></div>
+            <div v-if="leftoverMsg" class="setting-row"><span>{{ leftoverMsg }}</span></div>
+            <template v-if="leftoverChecked && leftoverItems.length">
+              <div v-for="it in leftoverItems" :key="it.service" class="setting-row"><span>{{ it.service }}</span><b>{{ (it.protocols || []).join(' / ') }}</b></div>
+              <div class="setting-row"><span>确认清理以上服务中仍指向本软件的旧版协议（不碰其他软件写入的值）</span><button @click="cleanLeftovers">确认清理</button></div>
+            </template>
             <div class="setting-row"><span>开机自启</span><button class="switch" :class="{on:autostart}" @click="autostart=!autostart; saveSettings()"><i></i></button></div>
             <div class="setting-row"><span>终端注入</span><b>{{ running ? '已注入（新开终端走规则）' : '未注入' }}</b></div>
           </div>
@@ -53,7 +59,7 @@
 </template>
 <script setup>
 import Icon from './Icon.vue'
-defineProps(['running', 'busy', 'toggle', 'tun', 'toggleTun', 'toggleError', 'saveSettings', 'modeList', 'mode', 'setMode', 'call', 'forcedApps', 'saveDns', 'saveLogLevel', 'appVersion', 'updateChecking', 'checkUpdate', 'updateUrl', 'openUpdateDownload', 'updateMsg', 'version', 'openKernelConfig', 'copyPort', 'copyText', 'allowLan'])
+defineProps(['running', 'busy', 'toggle', 'tun', 'toggleTun', 'toggleError', 'saveSettings', 'modeList', 'mode', 'setMode', 'call', 'forcedApps', 'saveDns', 'saveLogLevel', 'appVersion', 'updateChecking', 'checkUpdate', 'updateUrl', 'openUpdateDownload', 'updateMsg', 'version', 'openKernelConfig', 'copyPort', 'copyText', 'allowLan', 'leftoverItems', 'leftoverChecked', 'leftoverMsg', 'scanLeftovers', 'cleanLeftovers'])
 const autostart = defineModel('autostart')
 const port = defineModel('port')
 const dnsOverride = defineModel('dnsOverride')

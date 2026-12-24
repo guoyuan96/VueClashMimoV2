@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
-use crate::runstate::RunState;
+use crate::runstate::{ProxyState, RunState};
 
 pub struct Shared {
     state: Value,
@@ -21,9 +21,9 @@ pub struct Shared {
     core: Option<Child>,
     core_pid: u32,
     core_started_at: i64,
-    run: RunState, // 单一事实源：模式/代理意愿/TUN/启停互斥/代次（runstate.rs）
+    run: RunState, // 单一事实源：模式/代理状态机/TUN/启停互斥/代次（runstate.rs）
     quitting: bool,
-    we_set_proxy: bool,
+    proxy_lease: Option<ProxyLease>, // 本软件系统代理租约：只修改/释放租约记录的服务与协议
     last_totals: (u64, u64, i64), // up, down, t_ms
     speed: Value,
     last_proxy_speed: Option<Value>,
@@ -52,6 +52,30 @@ pub struct Shared {
     restart_next_at: i64, // 下次允许自动拉起的时间戳 ms（0=立即）
 }
 pub type SharedState = Arc<Mutex<Shared>>;
+
+// 系统代理租约（2026-12-25）：V2 自己的写入记录，不是系统级所有权标记。
+// 记录实际写入的网络服务、host/port、代次号以及成功写入的协议；关闭/让出前仍以当前系统读回值为准，
+// 只处理租约服务里仍指向本软件端口的协议，绝不误伤后来被 Clash Verge 改为 7897 的值。
+#[derive(Clone, Debug, PartialEq)]
+struct ProxyLease {
+    service: String,
+    host: String,
+    port: u16,
+    generation: u64,
+    web: bool,
+    secure: bool,
+    socks: bool,
+}
+impl ProxyLease {
+    fn has(&self, kind: &str) -> bool {
+        match kind { "web" => self.web, "secure" => self.secure, "socks" => self.socks, _ => false }
+    }
+    fn from_state(service: String, host: String, port: u16, generation: u64, st: &Value) -> Self {
+        let ours = |k: &str| st.get(k).map(|x| !x.is_null() && is_ours(x, port as u64)).unwrap_or(false);
+        Self { service, host, port, generation, web: ours("web"), secure: ours("secure"), socks: ours("socks") }
+    }
+    fn any(&self) -> bool { self.web || self.secure || self.socks }
+}
 
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
@@ -824,6 +848,12 @@ fn core_bin(app: &Option<AppHandle>) -> PathBuf {
     data_dir().join("mihomo").join(name)
 }
 fn write_config(shared: &SharedState) -> Result<PathBuf, String> {
+    let _tx = crate::config_tx::lock_tx();
+    write_config_unlocked(shared)
+}
+// 进入配置事务必须已持有 config_tx::lock_tx()：生成→校验→备份/替换→热重载/回滚作为一个整体串行，
+// 并发线程不再互相覆盖 config.yaml.bak 或中途插入。
+fn write_config_unlocked(shared: &SharedState) -> Result<PathBuf, String> {
     let app = { let sh = shared.lock().unwrap(); sh.app.clone() };
     let dir = data_dir().join("mihomo");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -851,7 +881,7 @@ fn write_config(shared: &SharedState) -> Result<PathBuf, String> {
     if fp != cached {
         let out = Command::new(&bin).args(crate::config_tx::validate_args(&dir, &tmp)).output();
         match out {
-            Ok(o) if o.status.success() => { shared.lock().unwrap().config_fingerprint = fp; }
+            Ok(o) if o.status.success() => {}
             Ok(o) => {
                 let _ = std::fs::remove_file(&tmp);
                 let detail = crate::config_tx::tail_lines(&String::from_utf8_lossy(&o.stderr), 3);
@@ -861,12 +891,18 @@ fn write_config(shared: &SharedState) -> Result<PathBuf, String> {
             Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(format!("配置校验跑不起来，旧配置未动：{}", e)); }
         }
     }
-    crate::config_tx::commit_atomic(&dir, &tmp)?;
+    if let Err(e) = crate::config_tx::commit_atomic(&dir, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // 只有真正提交成功后才更新指纹（提交失败时缓存指纹必须仍与磁盘一致）
+    shared.lock().unwrap().config_fingerprint = fp;
     Ok(dir)
 }
 /// 配置事务提交：校验落盘后热重载；热重载失败回滚 .bak 并重载旧配置，网络不断。
 fn reload_config_tx(shared: &SharedState) -> Result<(), String> {
-    write_config(shared)?;
+    let _tx = crate::config_tx::lock_tx();
+    write_config_unlocked(shared)?;
     match core_api("PUT", "/configs?force=true", Some(&json!({"path": config_file().to_string_lossy()}))) {
         Ok(_) => { apply_selection(shared); Ok(()) },
         Err(e) => {
@@ -1095,11 +1131,69 @@ fn proxy_busy_guard(shared: &SharedState) -> ProxyBusyGuard {
     shared.lock().unwrap().proxy_busy = true;
     ProxyBusyGuard(shared.clone())
 }
+// 只读单个网络服务的 Web/HTTPS/SOCKS 三个系统代理项（2026-12-25 规范：范围统一为主用服务/租约服务）。
+fn service_proxy_state_raw(svc: &str) -> Value {
+    #[cfg(target_os = "macos")]
+    {
+        let (_, w) = run_cmd("networksetup", &["-getwebproxy", svc]);
+        let (_, sec) = run_cmd("networksetup", &["-getsecurewebproxy", svc]);
+        let (_, socks) = run_cmd("networksetup", &["-getsocksfirewallproxy", svc]);
+        json!({"service": svc, "active": true, "web": parse_proxy_out(&w),
+            "secure": parse_proxy_out(&sec), "socks": parse_proxy_out(&socks)})
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (_, mode) = run_cmd("gsettings", &["get", "org.gnome.system.proxy", "mode"]);
+        let (_, host) = run_cmd("gsettings", &["get", "org.gnome.system.proxy.http", "host"]);
+        let (_, port) = run_cmd("gsettings", &["get", "org.gnome.system.proxy.http", "port"]);
+        let port: u64 = port.trim().parse().unwrap_or(0);
+        if mode.contains("manual") && port > 0 {
+            let h = host.trim().trim_matches('\'');
+            json!({"service": svc, "active": true, "web": {"enabled": true, "host": h, "port": port},
+                "secure": {"enabled": false, "host": "", "port": 0}, "socks": {"enabled": false, "host": "", "port": 0}})
+        } else {
+            json!({"service": svc, "active": true, "web": {"enabled": false, "host": "", "port": 0},
+                "secure": {"enabled": false, "host": "", "port": 0}, "socks": {"enabled": false, "host": "", "port": 0}})
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Value::Null
+    }
+}
+// 强制重读当前主用服务（默认路由实时探测，不用 5 秒缓存）；识别失败返回空数组，
+// 绝不静默回退为扫描全部服务（2026-12-25 规范：范围不确定时拒绝修改）。
+fn active_proxy_state_fresh() -> Value {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(svc) = detect_active_service() {
+            json!([service_proxy_state_raw(&svc)])
+        } else {
+            json!([])
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        json!([service_proxy_state_raw("GNOME")])
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        json!([])
+    }
+}
+#[allow(dead_code)] // 强制刷新路径：副作用操作在外部占用检查/开启前可直接调用，保证读的是实时主用服务
+fn system_proxy_states_fresh(shared: &SharedState) -> Value {
+    // 强制刷新主用服务缓存（有副作用的操作必须用实时默认路由，不能用旧缓存）
+    let _ = active_service_name_fresh();
+    let result = active_proxy_state_fresh();
+    shared.lock().unwrap().proxy_cache = Some((now_ms(), result.clone()));
+    result
+}
 fn system_proxy_states(shared: &SharedState) -> Value {
     {
         let sh = shared.lock().unwrap();
         if let Some((t, v)) = &sh.proxy_cache {
-            if now_ms() - t < 5000 { return v.clone(); } // 5s缓存减少 networksetup 派生
+            if now_ms() - t < 5000 { return v.clone(); } // 5s缓存减少 networksetup 派生（普通 UI 查询可用）
         }
     }
     // 缓存未命中时等系统代理写操作完成再读，避免缓存住写一半的状态
@@ -1110,60 +1204,18 @@ fn system_proxy_states(shared: &SharedState) -> Value {
             if now_ms() - t < 5000 { return v.clone(); }
         }
     }
-    let result = system_proxy_states_raw();
+    let result = active_proxy_state_raw();
     shared.lock().unwrap().proxy_cache = Some((now_ms(), result.clone()));
     result
-}
-// 强制重读并刷新缓存（不受 5 秒缓存影响；调用方需持有 PROXY_OP_LOCK 或确认无并发写）
-fn system_proxy_states_fresh(shared: &SharedState) -> Value {
-    let result = system_proxy_states_raw();
-    shared.lock().unwrap().proxy_cache = Some((now_ms(), result.clone()));
-    result
-}
-fn system_proxy_states_raw() -> Value {
-    #[cfg(target_os = "macos")]
-    {
-        let active = active_service_name();
-        let mut out = Vec::new();
-        for svc in mac_services() {
-            let (_, w) = run_cmd("networksetup", &["-getwebproxy", &svc]);
-            let (_, sec) = run_cmd("networksetup", &["-getsecurewebproxy", &svc]);
-            let (_, socks) = run_cmd("networksetup", &["-getsocksfirewallproxy", &svc]);
-            let is_act = active.as_deref() == Some(svc.as_str());
-            out.push(json!({"service": svc, "active": is_act, "web": parse_proxy_out(&w), "secure": parse_proxy_out(&sec), "socks": parse_proxy_out(&socks)}));
-        }
-        return Value::Array(out);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let (_, mode) = run_cmd("gsettings", &["get", "org.gnome.system.proxy", "mode"]);
-        let (_, host) = run_cmd("gsettings", &["get", "org.gnome.system.proxy.http", "host"]);
-        let (_, port) = run_cmd("gsettings", &["get", "org.gnome.system.proxy.http", "port"]);
-        let port: u64 = port.trim().parse().unwrap_or(0);
-        if mode.contains("manual") && port > 0 {
-            return json!([{"service":"GNOME","active":true,"web":{"enabled":true,"host":host.trim().trim_matches('\''),"port":port}}]);
-        }
-        return json!([]);
-    }
-    #[allow(unreachable_code)]
-    let fallback = json!([]);
-    fallback
 }
 fn is_ours(x: &Value, port: u64) -> bool {
     x.get("enabled").and_then(|v| v.as_bool()) == Some(true)
         && x.get("host").and_then(|v| v.as_str()) == Some("127.0.0.1")
         && x.get("port").and_then(|v| v.as_u64()) == Some(port)
 }
-// 当前主用网络服务（真正承载默认流量的那个，如 Wi-Fi / 10G网线）。
-// 2026-12-24 真机根因：多服务 Mac（Wi-Fi + Thunderbolt Bridge + 10G网线）上别的代理软件（Clash Verge）
-// 只改写主用服务的系统代理；旧判定“任一服务指向本软件就算系统代理开着”会被非主用服务（仍指向 45617）
-// 骗过 → 看门狗永不重新接管、界面显示已连接，实际 Wi-Fi 流量走 7897/被关闭，查 IP 与所选节点不一致。
-// 判定必须以主用服务为准。route get default 给默认出口网卡，再用 networksetup -listnetworkserviceorder
-// 的 (Hardware Port: ..., Device: en1) 映射回服务名；TUN/VPN 接管默认路由（utun）时退回按服务顺序找
-// 第一块 up 且有 IPv4 的物理网卡。结果缓存 5 秒（切网后很快跟上）。
-fn active_service_name() -> Option<String> {
-    static CACHE: Mutex<Option<(i64, Option<String>)>> = Mutex::new(None);
-    if let Ok(g) = CACHE.lock() { if let Some((t, v)) = &*g { if now_ms() - t < 5000 { return v.clone(); } } }
+// 实时探测当前主用网络服务（默认路由网卡 → networksetup -listnetworkserviceorder 的 Device 映射）。
+// 2026-12-25 规范：识别失败返回 None，调用方必须拒绝修改；不再退化为“扫全部服务/随便挑一个物理网卡”。
+fn detect_active_service() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         // 用绝对路径：GUI 进程（launchd 启动）的 PATH 不保证含 /sbin、/usr/sbin
@@ -1188,38 +1240,52 @@ fn active_service_name() -> Option<String> {
                 }
             }
         }
-        let pick = if !iface.is_empty() && !["utun", "lo", "ppp"].iter().any(|p| iface.starts_with(p)) {
+        let is_virtual = |d: &str| ["utun", "lo", "ppp", "bridge"].iter().any(|p| d.starts_with(p));
+        let pick = if !iface.is_empty() && !is_virtual(&iface) {
             pairs.iter().find(|(_, d)| *d == iface).map(|(s, _)| s.clone())
         } else { None };
+        // 路由走 utun/VPN 时：按服务顺序找第一块 up 且有 IPv4 的物理网卡（仍需真实有 IP，不瞎猜）
         let pick = pick.or_else(|| {
             pairs.iter().find(|(_, d)| {
-                if ["utun", "lo"].iter().any(|p| d.starts_with(p)) { return false; }
+                if is_virtual(d) { return false; }
                 let (_, o) = run_cmd("/sbin/ifconfig", &[d]);
                 o.contains("inet ") && !o.contains("status: inactive")
             }).map(|(s, _)| s.clone())
         });
-        // 全部探测失败（没权限/无网络）时退回第一个物理网卡服务
-        let pick = pick.or_else(|| pairs.iter().find(|(_, d)| d.starts_with("en") || d.starts_with("eth")).map(|(s, _)| s.clone()));
-        if let Ok(mut g) = CACHE.lock() { *g = Some((now_ms(), pick.clone())); }
-        return pick;
+        pick
     }
-    #[allow(unreachable_code)]
-    None
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+static ACTIVE_SERVICE_CACHE: Mutex<Option<(i64, Option<String>)>> = Mutex::new(None);
+// 普通 UI 查询允许 5 秒缓存；开启/关闭/让出等关键操作必须用 active_service_name_fresh() 实时探测。
+fn active_service_name() -> Option<String> {
+    if let Ok(g) = ACTIVE_SERVICE_CACHE.lock() {
+        if let Some((t, v)) = &*g { if now_ms() - t < 5000 { return v.clone(); } }
+    }
+    active_service_name_fresh()
+}
+fn active_service_name_fresh() -> Option<String> {
+    let pick = detect_active_service();
+    if let Ok(mut g) = ACTIVE_SERVICE_CACHE.lock() { *g = Some((now_ms(), pick.clone())); }
+    pick
 }
 // 主用服务系统代理归属：Ours=启用的协议全部指向本软件；Off=主用服务一个代理都未启用；
-// Other=主用服务指向别的代理（其他软件改写、失效端口 7897 等，不能当“已关闭”忽略）。
+// Other=主用服务指向别的代理（其他软件改写、失效端口 7897 等，不能当“已关闭”忽略）；
+// Unknown=无法识别主用服务（不扫描其他服务、不猜）。
 #[derive(Clone, Debug, PartialEq)]
-enum ProxyOwner { Ours, Off, Other(String) }
+enum ProxyOwner { Ours, Off, Other(String), Unknown }
+#[allow(dead_code)] // 兼容旧调用：仅供诊断/测试，主流程不再用“任意服务命中”判断归属
 fn states_any_ours(states: &Value, port: u64) -> bool {
     states.as_array().map(|a| a.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| !x.is_null() && is_ours(x, port)).unwrap_or(false)))).unwrap_or(false)
 }
 fn proxy_owner(states: &Value, port: u64) -> ProxyOwner {
     let arr = states.as_array().cloned().unwrap_or_default();
     let Some(st) = arr.iter().find(|st| st.get("active").and_then(|v| v.as_bool()) == Some(true)) else {
-        // 没有主用服务信息（非 macOS / 探测失败）：退化为“任一服务指向本软件算开”
-        if states_any_ours(states, port) { return ProxyOwner::Ours; }
-        let any_on = arr.iter().any(|st| ["web","secure","socks"].iter().any(|k| st.get(k).map(|x| x.get("enabled").and_then(|v| v.as_bool()) == Some(true)).unwrap_or(false)));
-        return if any_on { ProxyOwner::Other("其他网络服务上启用了代理".into()) } else { ProxyOwner::Off };
+        // 没有主用服务信息：返回 Unknown，由调用方拒绝修改/保守处理，不扫描其他服务
+        return ProxyOwner::Unknown;
     };
     let items: Vec<(&str, &Value)> = ["web","secure","socks"].iter().filter_map(|k| st.get(*k).filter(|x| x.get("enabled").and_then(|v| v.as_bool()) == Some(true)).map(|x| (*k, x))).collect();
     if items.is_empty() { return ProxyOwner::Off; }
@@ -1252,28 +1318,42 @@ fn other_live_proxies(states: &Value, port: u64) -> Vec<String> {
     }
     out.sort(); out.dedup(); out
 }
-// 其他代理软件（如 Clash Verge）的 TUN 是否正在接管流量：存在 utun 网卡但地址不是本软件的 198.19.0.1，
-// 且默认路由/分流路由（覆盖面 >=90% IPv4，算法同 tun_takeover_iface）走它。空 utun（无 inet/无路由）不算。
-fn foreign_tun_takeover(ifconfig: &str, netstat: &str, route_default: &str) -> Option<String> {
+// 其他代理软件（如 Clash Verge）的 TUN 是否正在接管流量（2026-12-25 增强）：
+// 1) 候选必须是 UP 且带 inet/inet6 的 utun（排除本软件 198.19.0.1；空 utun、未 UP 不算）；
+// 2) 判定接管：IPv4/IPv6 默认路由走它，或 IPv4 分流覆盖 >=90%，或 IPv6 有 default/大前缀路由走它；
+// 3) 归属：198.18.0.0/15 fake-ip 段或存在其他代理进程 → 外部代理；仅连接系统 VPN 且无其他代理进程 → 不算；
+//    归属未知但确实接管路由 → 保守按占用处理（避免 V2 抢占系统代理/路由）。
+fn foreign_tun_takeover(ifconfig: &str, netstat4: &str, netstat6: &str, route4_default: &str,
+    route6_default: &str, vpn_connected: bool, other_proxy_running: bool) -> Option<String> {
+    // (接口名, 非本软件 IPv4, 全局 IPv6, UP)
+    let mut cands: Vec<(String, bool, bool, bool)> = Vec::new();
     let mut cur = String::new();
-    let mut candidates: Vec<String> = Vec::new();
     for line in ifconfig.lines() {
         if !line.starts_with(char::is_whitespace) {
             cur = line.split(':').next().unwrap_or("").to_string();
-        } else if cur.starts_with("utun") && line.contains("inet ") && !line.contains("inet 198.19.0.1") {
-            if !candidates.contains(&cur) { candidates.push(cur.clone()); }
+            if cur.starts_with("utun") {
+                cands.push((cur.clone(), false, false, line.contains("UP")));
+            }
+        } else if cur.starts_with("utun") {
+            if let Some(c) = cands.last_mut() {
+                if line.contains("inet ") && !line.contains("inet 198.19.0.1") { c.1 = true; }
+                if line.contains("inet6 ") && !line.contains("inet6 fe80") && !line.contains("inet6 ::1") { c.2 = true; }
+            }
         }
     }
-    let route_if = route_default.lines().find_map(|l| l.trim().strip_prefix("interface:")).map(|s| s.trim().to_string());
-    for iface in candidates {
-        if route_if.as_deref() == Some(iface.as_str()) { return Some(iface); }
-        let mut seen: Vec<&str> = Vec::new();
-        let mut covered: u64 = 0;
-        for line in netstat.lines() {
+    let iface_of = |out: &str| out.lines().find_map(|l| l.trim().strip_prefix("interface:")).map(|s| s.trim().to_string());
+    let r4 = iface_of(route4_default);
+    let r6 = iface_of(route6_default);
+    for (iface, has_v4, has_v6, up) in cands {
+        if !up || (!has_v4 && !has_v6) { continue; }
+        // IPv4 分流覆盖
+        let mut cov4: u64 = 0;
+        let mut seen4: Vec<&str> = Vec::new();
+        for line in netstat4.lines() {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() < 4 || !cols.iter().any(|c| *c == iface) { continue; }
             let dest = cols[0];
-            if seen.contains(&dest) { continue; }
+            if seen4.contains(&dest) { continue; }
             let prefix: u32 = match dest.split_once('/') {
                 Some((_, p)) => match p.parse() { Ok(v) => v, Err(_) => continue },
                 None => {
@@ -1283,26 +1363,75 @@ fn foreign_tun_takeover(ifconfig: &str, netstat: &str, route_default: &str) -> O
                 }
             };
             if prefix == 0 || prefix > 16 { continue; }
-            seen.push(dest);
-            covered += 1u64 << (32 - prefix);
+            seen4.push(dest);
+            cov4 += 1u64 << (32 - prefix);
         }
-        if covered * 10 >= (1u64 << 32) * 9 { return Some(iface); }
+        let broad4 = cov4 * 10 >= (1u64 << 32) * 9;
+        // IPv6 默认/大前缀路由
+        let mut v6_routed = false;
+        for line in netstat6.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 4 || !cols.iter().any(|c| *c == iface) { continue; }
+            let dest = cols[0];
+            if dest == "default" || dest == "::/0" { v6_routed = true; break; }
+            if let Some((_, p)) = dest.split_once('/') {
+                if let Ok(prefix) = p.parse::<u32>() { if prefix <= 48 { v6_routed = true; break; } }
+            }
+        }
+        let takes = r4.as_deref() == Some(iface.as_str())
+            || r6.as_deref() == Some(iface.as_str())
+            || broad4
+            || (has_v6 && v6_routed);
+        if !takes { continue; }
+        // 候选接口自身是否 198.18.0.0/15（Clash Verge TUN 典型 fake-ip 段）
+        let mut fake_ip_style = false;
+        let mut in_block = false;
+        for line in ifconfig.lines() {
+            if !line.starts_with(char::is_whitespace) {
+                in_block = line.starts_with(&format!("{}:", iface));
+            } else if in_block && line.contains("inet 198.18.") {
+                fake_ip_style = true; break;
+            }
+        }
+        if fake_ip_style || other_proxy_running { return Some(iface); }
+        if vpn_connected { return None; } // 系统 VPN 的 utun 不算外部代理
+        return Some(format!("{}（未知 utun，按外部接管处理）", iface));
     }
     None
+}
+fn foreign_tun_takeover_system() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (_, ifc) = run_cmd("/sbin/ifconfig", &[]);
+        let (_, ns4) = run_cmd("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
+        let (_, ns6) = run_cmd("/usr/sbin/netstat", &["-rn", "-f", "inet6"]);
+        let (_, rt4) = run_cmd("/sbin/route", &["-n", "get", "8.8.8.8"]);
+        let (_, rt6) = run_cmd("/sbin/route", &["-n", "get", "2001:4860:4860::8888"]);
+        let (_, nc) = run_cmd("/usr/sbin/scutil", &["--nc", "list"]);
+        let vpn_connected = nc.lines().any(|l| l.contains("Connected"));
+        let (_, psout) = run_cmd("/bin/ps", &["-axo", "command="]);
+        let other_proxy_running = psout.lines().any(|l| {
+            let low = l.to_lowercase();
+            low.contains("verge-mihomo") || low.contains("clash-verge") || low.contains("clash verge")
+                || (low.contains("mihomo") && !low.contains("vueclashmimo"))
+        });
+        foreign_tun_takeover(&ifc, &ns4, &ns6, &rt4, &rt6, vpn_connected, other_proxy_running)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 // V2 与 Clash Verge 等其他代理软件必须互斥：对方正在使用系统代理（主用服务指向活着的外部端口）
 // 或对方 TUN 正在接管流量时，本软件拒绝打开系统代理/TUN，已打开的则让出，绝不抢、不改对方设置。
 fn foreign_occupancy(shared: &SharedState) -> Option<String> {
     let port = state_port(shared);
-    let states = active_proxy_state_raw();
+    let states = active_proxy_state_fresh();
     let live = other_live_proxies(&states, port);
     if !live.is_empty() {
         return Some(format!("其他代理软件正在使用系统代理（{}）", live.join("、")));
     }
-    let (_, ifc) = run_cmd("/sbin/ifconfig", &[]);
-    let (_, ns) = run_cmd("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
-    let (_, rt) = run_cmd("/sbin/route", &["-n", "get", "8.8.8.8"]);
-    if let Some(u) = foreign_tun_takeover(&ifc, &ns, &rt) {
+    if let Some(u) = foreign_tun_takeover_system() {
         return Some(format!("其他代理软件的 TUN 正在接管流量（{}）", u));
     }
     None
@@ -1312,13 +1441,19 @@ fn active_proxy_state_raw() -> Value {
     #[cfg(target_os = "macos")]
     {
         if let Some(svc) = active_service_name() {
-            let (_, w) = run_cmd("networksetup", &["-getwebproxy", &svc]);
-            let (_, sec) = run_cmd("networksetup", &["-getsecurewebproxy", &svc]);
-            let (_, socks) = run_cmd("networksetup", &["-getsocksfirewallproxy", &svc]);
-            return json!([{"service": svc, "active": true, "web": parse_proxy_out(&w), "secure": parse_proxy_out(&sec), "socks": parse_proxy_out(&socks)}]);
+            json!([service_proxy_state_raw(&svc)])
+        } else {
+            json!([])
         }
     }
-    system_proxy_states_raw()
+    #[cfg(target_os = "linux")]
+    {
+        json!([service_proxy_state_raw("GNOME")])
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        json!([])
+    }
 }
 fn state_port(shared: &SharedState) -> u64 {
     shared.lock().unwrap().state.get("port").and_then(|v| v.as_u64()).unwrap_or(MIXED_PORT as u64)
@@ -1334,11 +1469,14 @@ fn local_endpoint_alive(host: &str, port: u16) -> bool {
     let addr: std::net::SocketAddr = if h == "::1" { format!("[::1]:{}", port) } else { format!("127.0.0.1:{}", port) }.parse().unwrap_or_else(|_| ([127,0,0,1], port).into());
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
+#[allow(dead_code)] // 冲突检测统一入口（仅主用服务）；主流程用 foreign_occupancy，保留给诊断/测试
 fn detect_conflict(shared: &SharedState) -> (Value, Vec<Value>) {
+    // 统一范围：只检查当前主用服务（system_proxy_states 已是主用服务单条；主用识别失败为空数组）
     let states = system_proxy_states(shared);
     let port = state_port(shared);
     let mut conflicts = Vec::new();
     for st in states.as_array().cloned().unwrap_or_default() {
+        if st.get("active").and_then(|v| v.as_bool()) == Some(false) { continue; }
         for k in ["web", "secure", "socks"] {
             if let Some(x) = st.get(k) {
                 let enabled = x.get("enabled").and_then(|v| v.as_bool()) == Some(true);
@@ -1352,6 +1490,40 @@ fn detect_conflict(shared: &SharedState) -> (Value, Vec<Value>) {
     }
     (states, conflicts)
 }
+fn kind_ours(st: &Value, kind: &str, port: u64) -> bool {
+    st.get(kind).map(|x| !x.is_null() && is_ours(x, port)).unwrap_or(false)
+}
+// 回滚本次开启过程中实际写过的协议（只关仍指向本软件端口的，不碰对方软件后写入的值）
+fn rollback_written_service(svc: &str, kinds: &[&'static str], port: u64) {
+    if kinds.is_empty() || svc.is_empty() { return; }
+    let st = service_proxy_state_raw(svc);
+    for (kind, off_cmd) in [("web", "-setwebproxystate"), ("secure", "-setsecurewebproxystate"), ("socks", "-setsocksfirewallproxystate")] {
+        if kinds.contains(&kind) && kind_ours(&st, kind, port) {
+            run_cmd("networksetup", &[off_cmd, svc, "off"]);
+        }
+    }
+}
+// 按租约释放旧服务上的本软件代理项（只处理租约记录的服务/协议，且当前仍指向本软件端口才关）
+fn release_lease_entries(lease: &ProxyLease) -> Result<(), String> {
+    if lease.service.is_empty() { return Ok(()); }
+    let lp = lease.port as u64;
+    let st = service_proxy_state_raw(&lease.service);
+    let mut off: Vec<(&str, &str)> = Vec::new();
+    for (kind, off_cmd) in [("web", "-setwebproxystate"), ("secure", "-setsecurewebproxystate"), ("socks", "-setsocksfirewallproxystate")] {
+        if lease.has(kind) && kind_ours(&st, kind, lp) {
+            run_cmd("networksetup", &[off_cmd, &lease.service, "off"]);
+            off.push((kind, off_cmd));
+        }
+    }
+    if !off.is_empty() {
+        let after = service_proxy_state_raw(&lease.service);
+        let residual: Vec<&str> = off.iter().filter(|(k, _)| kind_ours(&after, k, lp)).map(|(k, _)| *k).collect();
+        if !residual.is_empty() {
+            return Err(format!("租约服务 {} 上仍有本软件代理项（{}）未关闭", lease.service, residual.join("/")));
+        }
+    }
+    Ok(())
+}
 fn set_system_proxy(shared: &SharedState, on: bool) -> Result<String, String> {
     let _op = PROXY_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     { shared.lock().unwrap().proxy_cache = None; }
@@ -1359,72 +1531,150 @@ fn set_system_proxy(shared: &SharedState, on: bool) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         if !on {
-            // 关闭只关“指向本软件端口”的 (服务, 协议)（2026-12-23 扫描修复）：不能因为某个服务
-            // 指向本软件就把所有服务的 Web/Secure/SOCKS 全关掉，那会误关用户另一块网卡上自己的代理；
-            // 其他服务/其他协议原样保留，不还原旧快照
-            let states = system_proxy_states_fresh(shared);
-            for st in states.as_array().cloned().unwrap_or_default() {
-                let svc = match st.get("service").and_then(|v| v.as_str()) { Some(s) if !s.is_empty() => s.to_string(), _ => continue };
-                if st.get("web").map(|x| !x.is_null() && is_ours(x, port)).unwrap_or(false) { run_cmd("networksetup", &["-setwebproxystate", &svc, "off"]); }
-                if st.get("secure").map(|x| !x.is_null() && is_ours(x, port)).unwrap_or(false) { run_cmd("networksetup", &["-setsecurewebproxystate", &svc, "off"]); }
-                if st.get("socks").map(|x| !x.is_null() && is_ours(x, port)).unwrap_or(false) { run_cmd("networksetup", &["-setsocksfirewallproxystate", &svc, "off"]); }
+            // 关闭只关“指向本软件端口”的 (服务, 协议)（2026-12-25 规范）：只处理租约记录的服务/协议，
+            // 不扫描全部服务、不清理其他网卡旧遗留；且仅当该项当前仍指向本软件端口才关闭，
+            // 已被 Clash Verge 改为 7897 的保持不动（旧版残留交给 proxy-leftovers 诊断 + 用户确认清理）。
+            let lease = shared.lock().unwrap().proxy_lease.clone();
+            let Some(lease) = lease else {
+                return Ok("未持有系统代理租约，未修改任何网络服务".into());
+            };
+            if lease.service.is_empty() {
+                shared.lock().unwrap().proxy_lease = None;
+                return Ok("租约服务为空，未修改任何网络服务".into());
             }
-            // 回读确认没有“指向本软件”的服务残留（被其他软件改回或权限不足要报错）
-            let states = system_proxy_states_fresh(shared);
-            if states_any_ours(&states, port) {
-                return Err(format!("关闭系统代理后仍有网络服务指向 127.0.0.1:{}（可能被其他软件改回或权限不足）", port));
+            let svc = lease.service.clone();
+            let lp = lease.port as u64;
+            let before = service_proxy_state_raw(&svc);
+            let mut touched = false;
+            for (kind, off_cmd) in [("web", "-setwebproxystate"), ("secure", "-setsecurewebproxystate"), ("socks", "-setsocksfirewallproxystate")] {
+                if lease.has(kind) && kind_ours(&before, kind, lp) {
+                    // 只关指向本软件端口的 (租约服务, 租约协议)
+                    run_cmd("networksetup", &[off_cmd, &svc, "off"]);
+                    touched = true;
+                }
             }
-            return Ok("macOS 系统代理已关闭".into());
+            // 回读租约服务确认无本软件残留（被改写成 7897 的项本来就不关，也不算残留）
+            let after = service_proxy_state_raw(&svc);
+            let residual: Vec<&str> = [("web", "Web"), ("secure", "HTTPS"), ("socks", "SOCKS")].iter()
+                .filter(|(k, _)| lease.has(k) && kind_ours(&after, k, lp)).map(|(_, l)| *l).collect();
+            if !residual.is_empty() {
+                return Err(format!("关闭系统代理后租约服务 {} 仍指向 127.0.0.1:{}（{} 未关闭，可能权限不足或被其他软件改回）", svc, lp, residual.join("/")));
+            }
+            shared.lock().unwrap().proxy_lease = None;
+            return Ok(if touched {
+                format!("macOS 系统代理已关闭（仅释放租约服务 {}）", svc)
+            } else {
+                format!("租约服务 {} 上的本软件代理已不存在（可能已被其他软件改写），未关闭其他设置", svc)
+            });
         }
-        // 开启（含看门狗“被其他软件改走后重新接管”）：只写“和本软件端口不一致”的 (服务, 协议)。
-        // 旧实现每次都把全部服务 21 次 networksetup 重写一遍（真机重接管一次十几秒，期间对方 guard 又改走）；
-        // 现在重新接管通常只差主用服务那 1~3 个协议。写完回读；若被其他软件（Clash Verge guard 等）插队改走
-        // 立刻补写，最多 4 轮仍不对才报错。
+        // 开启（只写当前主用网络服务；2026-12-25 规范，绝不遍历所有服务）
+        let Some(svc0) = active_service_name_fresh() else {
+            return Err("无法识别当前主用网络服务，未修改任何系统代理设置（不回退为操作全部服务）".into());
+        };
         let ps = port.to_string();
+        let mut wrote_kinds: Vec<&'static str> = Vec::new();
         let mut last = String::new();
         for attempt in 0..4 {
-            let cur = system_proxy_states_fresh(shared);
-            for st in cur.as_array().cloned().unwrap_or_default() {
-                let svc = match st.get("service").and_then(|v| v.as_str()) { Some(s) if !s.is_empty() => s.to_string(), _ => continue };
-                let mut svc_diff = false;
-                for (kind, set_proxy, set_state) in [
-                    ("web", "-setwebproxy", "-setwebproxystate"),
-                    ("secure", "-setsecurewebproxy", "-setsecurewebproxystate"),
-                    ("socks", "-setsocksfirewallproxy", "-setsocksfirewallproxystate"),
-                ] {
-                    let ok_now = st.get(kind).map(|x| !x.is_null() && is_ours(x, port)).unwrap_or(false);
-                    if !ok_now {
-                        run_cmd("networksetup", &[set_proxy, &svc, "127.0.0.1", &ps]);
-                        run_cmd("networksetup", &[set_state, &svc, "on"]);
-                        svc_diff = true;
+            // 写入前强制刷新默认路由/主用服务；期间变了立刻停止并回滚旧服务上的本次写入
+            match active_service_name_fresh() {
+                Some(s) if s == svc0 => {}
+                Some(s) => {
+                    rollback_written_service(&svc0, &wrote_kinds, port);
+                    return Err(format!("主用网络服务在操作期间发生变化（{} → {}），已取消并回滚本软件对旧服务的写入", svc0, s));
+                }
+                None => {
+                    rollback_written_service(&svc0, &wrote_kinds, port);
+                    return Err("操作期间无法识别当前主用网络服务，已取消并回滚本软件写入".into());
+                }
+            }
+            let st = service_proxy_state_raw(&svc0);
+            let live = other_live_proxies(&json!([st]), port);
+            if !live.is_empty() {
+                rollback_written_service(&svc0, &wrote_kinds, port);
+                return Err(format!("当前主用服务 {} 正被其他代理软件占用（{}），未覆盖其设置", svc0, live.join("、")));
+            }
+            let mut changed = false;
+            for (kind, set_proxy, set_state) in [
+                ("web", "-setwebproxy", "-setwebproxystate"),
+                ("secure", "-setsecurewebproxy", "-setsecurewebproxystate"),
+                ("socks", "-setsocksfirewallproxy", "-setsocksfirewallproxystate"),
+            ] {
+                if !kind_ours(&st, kind, port) {
+                    run_cmd("networksetup", &[set_proxy, &svc0, "127.0.0.1", &ps]);
+                    run_cmd("networksetup", &[set_state, &svc0, "on"]);
+                    if !wrote_kinds.contains(&kind) { wrote_kinds.push(kind); }
+                    changed = true;
+                }
+            }
+            if changed { run_cmd("networksetup", &["-setproxybypassdomains", &svc0, "localhost", "127.0.0.1", "*.local"]); }
+            // 写入后再次确认主用服务没有变化，变了就回滚不能把代理留在错误服务上
+            match active_service_name_fresh() {
+                Some(s) if s == svc0 => {}
+                other => {
+                    rollback_written_service(&svc0, &wrote_kinds, port);
+                    return Err(format!("主用网络服务在写入过程中发生变化（{} 已不再主用，当前 {}），已回滚本软件写入",
+                        svc0, other.unwrap_or_else(|| "无法识别".into())));
+                }
+            }
+            let after = service_proxy_state_raw(&svc0);
+            let all_ours = ["web", "secure", "socks"].iter().all(|k| kind_ours(&after, k, port));
+            if all_ours {
+                // 新租约成功：若旧租约在另一个服务上，按租约安全释放旧服务（不扫描其他服务）
+                let old = shared.lock().unwrap().proxy_lease.clone();
+                if let Some(old) = old {
+                    if old.service != svc0 && old.service != "GNOME" {
+                        if let Err(e) = release_lease_entries(&old) {
+                            push_log(shared, &format!("level=warning 切换主用服务后释放旧租约服务 {} 失败：{}", old.service, e));
+                        }
                     }
                 }
-                if svc_diff { run_cmd("networksetup", &["-setproxybypassdomains", &svc, "localhost", "127.0.0.1", "*.local"]); }
+                let gen = shared.lock().unwrap().run.generation;
+                let lease = ProxyLease::from_state(svc0.clone(), "127.0.0.1".into(), port as u16, gen, &after);
+                shared.lock().unwrap().proxy_lease = Some(lease);
+                return Ok(format!("macOS 系统代理已开启（仅主用网络服务 {}）", svc0));
             }
-            let after = system_proxy_states_fresh(shared);
-            if proxy_is_ours(&after, port) { return Ok("macOS 系统代理已开启".into()); }
-            last = match proxy_owner(&after, port) {
+            last = match proxy_owner(&json!([after]), port) {
                 ProxyOwner::Other(d) => d,
                 ProxyOwner::Off => "主用服务代理未启用".into(),
                 ProxyOwner::Ours => "未知".into(),
+                ProxyOwner::Unknown => "无法识别主用服务".into(),
             };
             if attempt < 3 { std::thread::sleep(Duration::from_millis(200)); }
         }
-        return Err(format!("系统代理写入后回读不是主用服务的 127.0.0.1:{}（当前 {}），可能被其他软件改走或权限不足", port, last));
+        rollback_written_service(&svc0, &wrote_kinds, port);
+        return Err(format!("系统代理写入后回读主用服务 {} 未全部指向 127.0.0.1:{}（当前 {}），已取消并回滚本次写入", svc0, port, last));
     }
     #[cfg(target_os = "linux")]
     {
-        run_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", if on { "manual" } else { "none" }]);
-        if on {
-            for t in ["http", "https", "socks"] {
-                run_cmd("gsettings", &["set", &format!("org.gnome.system.proxy.{}", t), "host", "127.0.0.1"]);
-                run_cmd("gsettings", &["set", &format!("org.gnome.system.proxy.{}", t), "port", &port.to_string()]);
+        if !on {
+            let lease = shared.lock().unwrap().proxy_lease.clone();
+            let Some(lease) = lease else { return Ok("未持有系统代理租约，未修改系统代理".into()); };
+            let st = service_proxy_state_raw(&lease.service);
+            if lease.web && kind_ours(&st, "web", lease.port as u64) {
+                run_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", "none"]);
             }
+            shared.lock().unwrap().proxy_lease = None;
+            return Ok("系统代理已关闭（仅释放租约服务 GNOME）".into());
         }
-        return Ok(format!("系统代理已{}", if on { "开启" } else { "关闭" }));
+        run_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", "manual"]);
+        for t in ["http", "https", "socks"] {
+            run_cmd("gsettings", &["set", &format!("org.gnome.system.proxy.{}", t), "host", "127.0.0.1"]);
+            run_cmd("gsettings", &["set", &format!("org.gnome.system.proxy.{}", t), "port", &port.to_string()]);
+        }
+        let st = service_proxy_state_raw("GNOME");
+        if !kind_ours(&st, "web", port) {
+            run_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", "none"]);
+            return Err("系统代理写入后回读不是 127.0.0.1，已回滚".into());
+        }
+        let gen = shared.lock().unwrap().run.generation;
+        let lease = ProxyLease::from_state("GNOME".into(), "127.0.0.1".into(), port as u16, gen, &st);
+        shared.lock().unwrap().proxy_lease = Some(lease);
+        return Ok("系统代理已开启（GNOME）".into());
     }
-    #[allow(unreachable_code)]
-    Ok("此平台系统代理未实现（Windows 待补），终端注入可用".into())
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Ok("此平台系统代理未实现（Windows 待补），终端注入可用".into())
+    }
 }
 const MARK: &str = "# >>> vueclashmimo-v2 >>>";
 const MARK_END: &str = "# <<< vueclashmimo-v2 <<<";
@@ -2123,26 +2373,113 @@ fn reload_core(shared: &SharedState) -> Result<(), String> {
     }
     reload_config_tx(shared)
 }
+// 启动恢复：若当前主用服务系统代理仍指向本软件端口（如强杀后残留/热重启），据此重建租约。
+fn lease_from_current_active(shared: &SharedState) -> Option<ProxyLease> {
+    let svc = active_service_name_fresh()?;
+    let port = state_port(shared);
+    let st = service_proxy_state_raw(&svc);
+    let gen = shared.lock().unwrap().run.generation;
+    let lease = ProxyLease::from_state(svc, "127.0.0.1".into(), port as u16, gen, &st);
+    if lease.any() { Some(lease) } else { None }
+}
+// 独立诊断：只读扫描全部网络服务，列出旧版本遗留的、指向本软件端口但不在当前租约里的代理项。
+// 日常开关不走这里（日常只处理主用服务/租约服务）；用户确认后由 cleanup_proxy_leftovers 显式清理。
+fn scan_proxy_leftovers(shared: &SharedState) -> Value {
+    #[cfg(target_os = "macos")]
+    {
+        let port = state_port(shared);
+        let lease_svc = shared.lock().unwrap().proxy_lease.as_ref().map(|l| l.service.clone());
+        let mut items = Vec::new();
+        for svc in mac_services() {
+            if lease_svc.as_deref() == Some(svc.as_str()) { continue; } // 当前租约服务由正常关闭流程处理
+            let st = service_proxy_state_raw(&svc);
+            let mut kinds: Vec<&str> = Vec::new();
+            for (kind, label) in [("web", "Web"), ("secure", "HTTPS"), ("socks", "SOCKS")] {
+                if kind_ours(&st, kind, port) { kinds.push(label); }
+            }
+            if !kinds.is_empty() { items.push(json!({"service": svc, "protocols": kinds})); }
+        }
+        return json!({"port": port, "leaseService": lease_svc, "items": items});
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        json!({"port": state_port(shared), "leaseService": Value::Null, "items": []})
+    }
+}
+fn cleanup_proxy_leftovers(shared: &SharedState, arg: &Value) -> Result<Value, String> {
+    let list: Vec<String> = arg.get("services").and_then(|v| v.as_array()).or_else(|| arg.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    if list.is_empty() { return Err("未指定要清理的网络服务（先检测并向用户展示，再由用户确认清理）".into()); }
+    #[cfg(target_os = "macos")]
+    {
+        let port = state_port(shared);
+        let lease_svc = shared.lock().unwrap().proxy_lease.as_ref().map(|l| l.service.clone());
+        let active = active_service_name_fresh();
+        let mut cleaned = Vec::new();
+        for svc in list {
+            // 只清明确指定、且不是当前租约/当前主用的服务（主用服务走正常开关，避免误关正在用的代理）
+            if lease_svc.as_deref() == Some(svc.as_str()) || active.as_deref() == Some(svc.as_str()) { continue; }
+            let st = service_proxy_state_raw(&svc);
+            let mut done: Vec<&str> = Vec::new();
+            for (kind, off_cmd, label) in [("web", "-setwebproxystate", "Web"), ("secure", "-setsecurewebproxystate", "HTTPS"), ("socks", "-setsocksfirewallproxystate", "SOCKS")] {
+                if kind_ours(&st, kind, port) {
+                    run_cmd("networksetup", &[off_cmd, &svc, "off"]);
+                    done.push(label);
+                }
+            }
+            if !done.is_empty() { cleaned.push(json!({"service": svc, "protocols": done})); }
+        }
+        if !cleaned.is_empty() { push_log(shared, &format!("已按用户确认清理旧版代理残留：{} 个服务", cleaned.len())); }
+        return Ok(json!({"cleaned": cleaned}));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("此平台不支持系统代理残留清理".into())
+    }
+}
+// 端口/内核配置变化后仅按当前主用服务重新应用系统代理并同步 Active 状态。
+fn reapply_system_proxy(shared: &SharedState) -> Result<(), String> {
+    match set_system_proxy(shared, true) {
+        Ok(_) => {
+            let svc = shared.lock().unwrap().proxy_lease.as_ref().map(|l| l.service.clone());
+            let mut sh = shared.lock().unwrap();
+            sh.run.mark_proxy_active(svc);
+            sh.proxy_cache = None;
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!("系统代理未跟随新设置更新：{}", e);
+            let yielded = e.contains("正被其他代理软件占用") || e.contains("其他代理软件的 TUN");
+            {
+                let mut sh = shared.lock().unwrap();
+                if yielded { sh.run.mark_proxy_yielded(msg.clone()); } else { sh.run.mark_proxy_failed(msg.clone()); }
+                sh.proxy_cache = None;
+            }
+            set_terminal_env(shared, false);
+            push_log(shared, &format!("level=error {}", msg));
+            Err(msg)
+        }
+    }
+}
 fn stop_system_proxy_only(shared: &SharedState) -> String {
+    let _busy = proxy_busy_guard(shared);
+    let mut msgs: Vec<String> = Vec::new();
     {
         let mut sh = shared.lock().unwrap();
-        sh.run.desired_proxy = false;
-        sh.we_set_proxy = false;
-        sh.proxy_cache = None; // 强制重读，别被 5 秒缓存里的旧状态骗了（该关的时候必须关得掉）
+        sh.proxy_cache = None; // 强制重读
+        sh.run.mark_proxy_off(); // 用户主动关闭：状态机 Off，意愿由状态机推导
     }
-    let mut msgs: Vec<String> = Vec::new();
-    let (_, conflicts) = detect_conflict(shared);
-    let states = system_proxy_states(shared);
-    let port = state_port(shared);
-    let ours = states_any_ours(&states, port);
-    if ours {
-        match set_system_proxy(shared, false) { Ok(m) => msgs.push(m), Err(e) => msgs.push(format!("关系统代理失败：{}", e)) }
-        // 关就关干净：不再把接管前别的软件留下的快照还原回去（那多半是已退出软件的失效
-        // 127.0.0.1:7897 等死端口，还原后系统代理仍开着却没人监听，整机 HTTP 直接断网）。
-    } else if !conflicts.is_empty() {
-        msgs.push("系统代理现在是其他软件的，未动它".into());
-    } else {
-        msgs.push("系统代理未指向本软件，未做还原".into());
+    // 只释放本软件租约记录的服务/协议；不扫描全部服务、不清理其他网卡旧遗留；
+    // 不再把接管前别的软件留下的快照还原回去（旧快照逻辑已删除，其他软件的设置一律不碰）。
+    match set_system_proxy(shared, false) {
+        Ok(m) => { if !m.is_empty() { msgs.push(m); } }
+        Err(e) => {
+            let msg = format!("关系统代理失败：{}", e);
+            push_log(shared, &format!("level=error {}", msg));
+            { let mut sh = shared.lock().unwrap(); sh.run.mark_proxy_failed(msg.clone()); sh.proxy_cache = None; }
+            msgs.push(msg);
+        }
     }
     msgs.push(set_terminal_env(shared, false));
     // 内核常驻：关系统代理不杀内核（抄 Clash Verge），只撤系统代理指向；
@@ -2206,47 +2543,65 @@ fn verify_current_node_or_switch(shared: &SharedState) -> Result<(), String> {
 }
 fn start_all(shared: &SharedState, force: bool) -> Result<String, String> {
     require_subscription(shared, "打开系统代理")?;
-    shared.lock().unwrap().proxy_cache = None; // 点开关时重读系统代理现状，别拿 5 秒缓存误判
-    // 2026-12-24 互斥：V2 与 Clash Verge 等其他代理软件不能同时打开。对方活着占用主用服务系统代理
-    // （如 127.0.0.1:7897 在监听）或它的 TUN 正在接管流量时，本软件直接拒绝打开并保持原样（不改任何代理设置、
-    // 不弹确认框、不抢端口、不杀内核）；请用户先关闭对方或退出它。只有对方残留的失效死端口才允许直接覆盖。
     let _ = force;
-    if let Some(other) = foreign_occupancy(shared) {
-        let msg = format!("系统代理未打开：{}。本软件与它互斥、不能同时打开，本次未改动任何系统代理设置；请先关闭对方的系统代理/TUN（或退出该软件）后再试", other);
+    // 只有用户手动点击开启才进入 Starting（Yielded 不会自动恢复）；先清缓存与旧提示。
+    {
+        let mut sh = shared.lock().unwrap();
+        sh.run.begin_proxy_start();
+        sh.proxy_cache = None;
+    }
+    if active_service_name_fresh().is_none() {
+        let msg = "系统代理未打开：无法识别当前主用网络服务，未修改任何系统代理设置".to_string();
+        { let mut sh = shared.lock().unwrap(); sh.run.mark_proxy_failed(msg.clone()); }
         push_log(shared, &format!("level=warning 打开系统代理已拒绝：{}", msg));
         return Err(msg);
     }
-    // desired_proxy 等系统代理真正写入成功后再置 true：写之前 verify/ensure_core 可能耗时数秒，
-    // 提前置 true 会让看门狗在窗口内读到“非本软件代理”误判成外部关闭并把意愿改回 false
+    // 2026-12-24/25 互斥：V2 与 Clash Verge 等其他代理软件不能同时打开。对方活着占用主用服务系统代理
+    // （如 127.0.0.1:7897 在监听）或它的 TUN 正在接管流量时，本软件直接拒绝打开并保持原样（不改任何代理设置、
+    // 不弹确认框、不抢端口、不杀内核）；状态置 Yielded 等用户手动再试。只有对方残留的失效死端口才允许直接覆盖。
+    if let Some(other) = foreign_occupancy(shared) {
+        let msg = format!("系统代理未打开：{}。本软件与它互斥、不能同时打开，本次未改动任何系统代理设置；请先关闭对方的系统代理/TUN（或退出该软件）后再试", other);
+        { let mut sh = shared.lock().unwrap(); sh.run.mark_proxy_yielded(msg.clone()); }
+        push_log(shared, &format!("level=warning 打开系统代理已拒绝：{}", msg));
+        return Err(msg);
+    }
+    let _busy = proxy_busy_guard(shared);
     let result = (|| -> Result<String, String> {
         let a = ensure_core(shared)?;
         // 接管前先验当前节点真通（走 mixed 端口按当前模式查出口 IP）：不通就换活节点；
         // 无活节点直接失败，系统代理还没写，原设置原样保留，绝不接管后全机没网（2026-12-22）。
         verify_current_node_or_switch(shared)?;
         let b = set_system_proxy(shared, true)?;
-        { let mut sh = shared.lock().unwrap(); sh.we_set_proxy = true; sh.run.desired_proxy = true; }
         let c = set_terminal_env(shared, true);
         Ok(format!("{}；{}；{}", a, b, c))
     })();
-    if let Err(e) = &result {
-        // 回滚：内核先起、系统代理后写，内核失败时系统代理没动；写系统代理中途失败则还原
-        // 已写入部分（有快照还原快照，否则只关指向本软件的），清终端注入，内核常驻不杀，
-        // 绝不留「系统代理指向没在跑的内核」导致全机断网。
-        { shared.lock().unwrap().run.desired_proxy = false; }
-        // 回滚判定用真实状态，别被 5 秒缓存里写一半的旧值骗了（会跳过应有的回滚）
-        let states = system_proxy_states_fresh(shared);
-        let port = state_port(shared);
-        let ours = states_any_ours(&states, port);
-        if ours {
-            let _ = set_system_proxy(shared, false);
-            shared.lock().unwrap().we_set_proxy = false;
-            push_log(shared, "打开失败已回滚系统代理设置（关闭指向本软件的代理，不恢复旧的失效快照）");
+    match result {
+        Ok(msg) => {
+            let svc = {
+                let sh = shared.lock().unwrap();
+                sh.proxy_lease.as_ref().map(|l| l.service.clone()).or_else(|| sh.run.active_service.clone())
+            };
+            { let mut sh = shared.lock().unwrap(); sh.run.mark_proxy_active(svc); sh.proxy_cache = None; }
+            Ok(msg)
         }
-        set_terminal_env(shared, false);
-        // 内核常驻不杀：系统代理已回滚，流量不进内核，留着下次直接用
-        push_log(shared, &format!("level=error 打开系统代理失败：{}", e));
+        Err(e) => {
+            // 打开失败已回滚系统代理设置：只释放本软件租约（若有）；set_system_proxy(true) 失败时其内部已回滚
+            // 本次写入，绝不碰其他服务/软件；terminal 环境变量同步清除，内核常驻不杀。
+            let lease_exists = shared.lock().unwrap().proxy_lease.is_some();
+            if lease_exists { let _ = set_system_proxy(shared, false); }
+            set_terminal_env(shared, false);
+            let msg = if e.starts_with("系统代理未打开：") { e } else { format!("打开系统代理失败：{}", e) };
+            let yielded = msg.contains("正被其他代理软件占用") || msg.contains("其他代理软件的 TUN");
+            {
+                let mut sh = shared.lock().unwrap();
+                if yielded { sh.run.mark_proxy_yielded(msg.clone()); } else { sh.run.mark_proxy_failed(msg.clone()); }
+                sh.proxy_cache = None;
+            }
+            // 内核常驻不杀：系统代理已回滚，流量不进内核，留着下次直接用
+            push_log(shared, &format!("level=error {}", msg));
+            Err(msg)
+        }
     }
-    result
 }
 
 fn monitor_tun_learn(shared: &SharedState, conns: &[Value], flush: bool) -> usize {
@@ -2413,21 +2768,21 @@ fn polling_loop(shared: SharedState) {
     }
 }
 fn watchdog_loop(shared: SharedState) {
-    // 2026-12-24 互斥同步（不抢）：V2 与 Clash Verge 等代理软件必须互斥，不能同时打开，
-    // 也不互相改写/争抢系统代理。看门狗只做被动同步，5 秒一轮，只读主用服务的 3 个代理：
-    //   1) 主用服务系统代理被其他活着的代理软件占用，或对方 TUN 正在接管流量：本软件让出，
-    //      只关指向本软件的 (服务, 协议)、关掉本软件 TUN，desired_proxy=false，不抢回、不杀内核；
-    //   2) 系统代理被外部直接关闭 / 只剩失效死端口：同步为关闭，同样不抢回；
-    //   3) 用户点开时若被对方占用，start_all / TUN 入口直接拒绝并提示，不再出现两边都显示开着、
-    //      每 2 秒来回抢、流量走错端口无法上网。
+    // 2026-12-25 规范：看门狗只做检测、让出与 UI 状态同步，绝不自动恢复/抢占系统代理。
+    // 每 5 秒一轮，只强制读当前主用服务（识别失败返回空数组，不扫描其他服务）：
+    //   1) 检测到其他代理软件占用（主用服务指向活着的外部端口，或对方 TUN 在接管流量）：
+    //      若本软件在管理（Active/有租约/开了 TUN）→ 状态置 Yielded：仅按租约释放本软件系统代理项
+    //      （当前已变成 7897 的不碰）、清终端环境变量、关闭本软件 TUN（热重载不杀内核），不杀内核、不改对方设置；
+    //      已 Yielded 则保持 Yielded，不重复清理；
+    //   2) 外部代理释放后：只标记 externalReleased 供 UI 提示，保持 Yielded，绝不自动开启；
+    //      只有用户手动点击 start_all 才重新检查并尝试接管；
+    //   3) 系统代理被外部直接关闭（无其他软件占用）：同步关闭为 Off、清理本软件租约/终端环境，不抢回。
     let mut last_traffic = 0i64;
     loop {
         std::thread::sleep(Duration::from_secs(5));
-        let (quitting, desired, we_set, tun_on, port) = {
+        let (quitting, port) = {
             let sh = shared.lock().unwrap();
-            (sh.quitting, sh.run.desired_proxy, sh.we_set_proxy,
-             sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false),
-             sh.state.get("port").and_then(|v| v.as_u64()).unwrap_or(MIXED_PORT as u64))
+            (sh.quitting, sh.state.get("port").and_then(|v| v.as_u64()).unwrap_or(MIXED_PORT as u64))
         };
         if quitting { break; }
         // 流量整点/午夜结算（内核没跑也结算、开机补算），5 秒一次即可
@@ -2436,67 +2791,80 @@ fn watchdog_loop(shared: SharedState) {
             last_traffic = now;
             { let mut sh = shared.lock().unwrap(); load_traffic(&mut sh); finalize_traffic(&mut sh); save_traffic(&mut sh, false); }
         }
-        if shared.lock().unwrap().proxy_busy { continue; } // 正在切换端口/写系统代理/TUN，别把半途状态当外部接管
-        let states = active_proxy_state_raw();
+        if shared.lock().unwrap().proxy_busy { continue; } // 正在切换端口/写系统代理/TUN，别把半途状态当成外部接管
+        let states = active_proxy_state_fresh();
+        let active_known = states.as_array().map(|a| a.iter().any(|s| s.get("active").and_then(|v| v.as_bool()) == Some(true))).unwrap_or(false);
         let owner = proxy_owner(&states, port);
         let live = other_live_proxies(&states, port);
-        let (_, ifc) = run_cmd("/sbin/ifconfig", &[]);
-        let (_, ns) = run_cmd("/usr/sbin/netstat", &["-rn", "-f", "inet"]);
-        let (_, rt) = run_cmd("/sbin/route", &["-n", "get", "8.8.8.8"]);
-        let ftun = foreign_tun_takeover(&ifc, &ns, &rt);
-        if !live.is_empty() || ftun.is_some() {
-            // 其他代理软件正在使用（系统代理或 TUN）：本软件立即让出，不抢
-            if !desired && !we_set && !tun_on && owner != ProxyOwner::Ours { continue; }
-            let what = match (live.is_empty(), ftun.as_deref()) {
-                (false, Some(u)) => format!("系统代理 {}，TUN {}", live.join("、"), u),
-                (false, None) => format!("系统代理 {}", live.join("、")),
-                (true, Some(u)) => format!("TUN {}", u),
-                _ => String::new(),
-            };
-            let has_ours = owner == ProxyOwner::Ours || states_any_ours(&system_proxy_states_fresh(&shared), port);
-            let mut closed_proxy = false;
-            if has_ours {
-                match set_system_proxy(&shared, false) {
-                    Ok(_) => closed_proxy = true,
-                    Err(e) => push_log(&shared, &format!("level=warning 互斥让出时关闭本软件系统代理失败：{}", e)),
-                }
-            }
-            if closed_proxy || desired || we_set { set_terminal_env(&shared, false); }
-            {
+        let ftun = foreign_tun_takeover_system();
+        let occupied = !live.is_empty() || ftun.is_some();
+        let (pstate, lease_exists, tun_on) = {
+            let sh = shared.lock().unwrap();
+            (sh.run.proxy_state, sh.proxy_lease.is_some(),
+             sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false))
+        };
+        if occupied {
+            if pstate == ProxyState::Yielded {
+                // 已经让出：只保证 UI 标记为未释放，不清理不抢不自动开
                 let mut sh = shared.lock().unwrap();
-                sh.run.desired_proxy = false;
-                sh.we_set_proxy = false;
+                if sh.run.proxy_external_released { sh.run.proxy_external_released = false; }
                 sh.proxy_cache = None;
+                continue;
             }
-            if tun_on {
+            if pstate == ProxyState::Active || lease_exists || tun_on {
+                let what = match (live.is_empty(), ftun.as_deref()) {
+                    (false, Some(u)) => format!("系统代理 {}，TUN {}", live.join("、"), u),
+                    (false, None) => format!("系统代理 {}", live.join("、")),
+                    (true, Some(u)) => format!("TUN {}", u),
+                    _ => String::new(),
+                };
+                // 仅释放本软件租约记录、且当前仍指向本软件端口的项；对方写入的 7897 绝不触碰
+                if lease_exists {
+                    match set_system_proxy(&shared, false) {
+                        Ok(_) => {}
+                        Err(e) => push_log(&shared, &format!("level=warning 互斥让出时释放本软件系统代理租约失败：{}", e)),
+                    }
+                }
+                set_terminal_env(&shared, false);
+                // 关闭本软件 TUN：按现有安全流程改配置+热重载；不杀内核、不改系统代理
+                if tun_on {
+                    {
+                        let mut sh = shared.lock().unwrap();
+                        if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(false)); }
+                        sh.run.tun = false;
+                        save_state(&sh.state);
+                    }
+                    if core_running(&shared) { let _ = reload_config_tx(&shared); }
+                }
                 {
                     let mut sh = shared.lock().unwrap();
-                    if let Some(o) = sh.state.as_object_mut() { o.insert("tun".into(), json!(false)); }
-                    sh.run.tun = false;
-                    save_state(&sh.state);
+                    sh.run.mark_proxy_yielded(what.clone());
+                    sh.proxy_cache = None;
                 }
-                if core_running(&shared) { let _ = reload_config_tx(&shared); }
-            }
-            if desired || we_set || tun_on || closed_proxy {
-                push_log(&shared, &format!("检测到其他代理软件占用（{}），本软件互斥让出：系统代理只关指向本软件的、TUN 同步为关闭、不抢回（内核常驻不杀）", what));
+                push_log(&shared, &format!("检测到其他代理软件占用（{}），本软件互斥让出：仅释放本软件租约与终端环境、TUN 同步关闭，不修改对方代理、不杀内核，等待用户手动开启", what));
             }
             continue;
         }
-        // 无其他软件占用：系统代理已不再指向本软件（被外部关闭，或只剩失效死端口）→ 同步为关闭、不抢回
-        if desired && owner != ProxyOwner::Ours {
-            let desc = match &owner {
-                ProxyOwner::Other(d) => format!("指向 {}（该端口已无进程监听）", d),
-                ProxyOwner::Off => "主用服务系统代理已关闭".to_string(),
-                ProxyOwner::Ours => String::new(),
-            };
+        // 外部代理已释放：只更新 UI 标记，保持 Yielded，绝不自动恢复
+        if pstate == ProxyState::Yielded {
+            let newly = { let mut sh = shared.lock().unwrap(); let was = sh.run.proxy_external_released; sh.run.mark_external_released(); !was };
+            { shared.lock().unwrap().proxy_cache = None; }
+            if newly {
+                push_log(&shared, "外部代理已释放，本软件保持已让出、不自动恢复；请手动点击「系统代理」开启");
+            }
+            continue;
+        }
+        if !active_known { continue; } // 主用服务识别失败：不做判断、不抢、不改状态
+        // 系统代理被外部直接关闭/清空（无其他代理软件占用）：同步为 Off，不抢回、不杀内核
+        if pstate == ProxyState::Active && owner != ProxyOwner::Ours {
+            if lease_exists { let _ = set_system_proxy(&shared, false); }
+            set_terminal_env(&shared, false);
             {
                 let mut sh = shared.lock().unwrap();
-                sh.run.desired_proxy = false;
-                sh.we_set_proxy = false;
+                sh.run.mark_proxy_off();
                 sh.proxy_cache = None;
             }
-            set_terminal_env(&shared, false);
-            push_log(&shared, &format!("系统代理已不再由本软件接管（{}），已同步为关闭、不抢回（内核常驻不杀）", desc));
+            push_log(&shared, "系统代理已不再由本软件接管（已被外部关闭或仅剩失效死端口），已同步为关闭、不抢回（内核常驻不杀）");
         }
     }
 }
@@ -3098,11 +3466,15 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
         }
         "network-info" => Ok(network_info(shared, arg.as_bool().unwrap_or(false))),
         "wifi-info" => Ok(network_info(shared, arg.as_bool().unwrap_or(false)).get("wifi").cloned().unwrap_or(json!({}))),
+        "proxy-leftovers" => Ok(scan_proxy_leftovers(shared)),
+        "cleanup-proxy-leftovers" => cleanup_proxy_leftovers(shared, arg),
         "state" => {
+            // 普通 UI 状态查询：只看当前主用服务（允许 5 秒缓存；关键开关操作会强制刷新）
             let states = system_proxy_states(shared);
             let port = state_port(shared);
             let system_on = proxy_is_ours(&states, port);
             let owner = proxy_owner(&states, port);
+            let active_now = active_service_name();
             let running = core_running(shared);
             let mut sh = shared.lock().unwrap();
             let mut out = sh.state.as_object().cloned().unwrap_or_default();
@@ -3110,8 +3482,10 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
             out.insert("subscription".into(), current_sub(&sh.state).map(|s| sanitize_sub(&s)).unwrap_or(Value::Null));
             out.insert("running".into(), json!(system_on));
             out.insert("systemProxyOn".into(), json!(system_on));
-            out.insert("systemProxyOwner".into(), json!(match &owner { ProxyOwner::Ours => "ours", ProxyOwner::Off => "off", ProxyOwner::Other(_) => "other" }));
+            out.insert("systemProxyOwner".into(), json!(match &owner {
+                ProxyOwner::Ours => "ours", ProxyOwner::Off => "off", ProxyOwner::Other(_) => "other", ProxyOwner::Unknown => "unknown" }));
             out.insert("systemProxyOther".into(), json!(match &owner { ProxyOwner::Other(d) => d.clone(), _ => String::new() }));
+            out.insert("activeServiceNow".into(), json!(active_now));
             out.insert("coreRunning".into(), json!(running));
             out.insert("runState".into(), sh.run.snapshot(sh.core_pid));
             out.insert("coreStartedAt".into(), json!(sh.core_started_at));
@@ -3251,9 +3625,14 @@ fn dispatch(shared: &SharedState, channel: &str, arg: &Value) -> Result<Value, S
             if on == cur && core_running(shared) {
                 return Ok(json!(if cur { "TUN 模式已开启" } else { "TUN 模式已关闭" }));
             }
-            // 2026-12-24 互斥：V2 与 Clash Verge 等不能同时打开。对方正占用系统代理（活端口）或对方 TUN
+            // 2026-12-24/25 互斥：V2 与 Clash Verge 等不能同时打开。对方正占用系统代理（活端口）或对方 TUN
             // 正在接管流量时，拒绝开启 TUN，不改状态、不热重载、不抢；关 TUN 永远允许（让出）。
             if on {
+                if active_service_name_fresh().is_none() {
+                    let msg = "TUN 未开启：无法识别当前主用网络服务，未改动 TUN 与系统代理设置".to_string();
+                    push_log(shared, &format!("level=warning 开启 TUN 已拒绝：{}", msg));
+                    return Err(msg);
+                }
                 if let Some(other) = foreign_occupancy(shared) {
                     let msg = format!("TUN 未开启：{}。本软件与它互斥、不能同时打开，本次未改动 TUN 与系统代理设置；请先关闭对方的系统代理/TUN（或退出该软件）后再试", other);
                     push_log(shared, &format!("level=warning 开启 TUN 已拒绝：{}", msg));
@@ -3877,10 +4256,18 @@ fn settings(shared: &SharedState, s: &Value) -> Result<Value, String> {
     }
     if port_changed && core_running(shared) {
         let _busy = proxy_busy_guard(shared);
-        reload_core(shared)?;
-        if shared.lock().unwrap().run.desired_proxy {
-            set_system_proxy(shared, true)?;
-            { shared.lock().unwrap().we_set_proxy = true; }
+        let was_active = shared.lock().unwrap().run.desired_proxy();
+        // 端口变化：先按旧租约释放旧端口的系统代理，再热重载新端口，最后按新端口重新接管主用服务
+        if was_active { let _ = set_system_proxy(shared, false); }
+        if let Err(e) = reload_core(shared) {
+            let msg = format!("端口切换后内核重载失败，系统代理已释放未自动恢复：{}", e);
+            { let mut sh = shared.lock().unwrap(); sh.run.mark_proxy_failed(msg.clone()); sh.proxy_cache = None; }
+            set_terminal_env(shared, false);
+            push_log(shared, &format!("level=error {}", msg));
+            return Err(msg);
+        }
+        if was_active {
+            reapply_system_proxy(shared)?;
             set_terminal_env(shared, true);
         }
         return Ok(json!(format!("设置已保存，端口已切换到 {} 并生效", state_port(shared))));
@@ -3941,10 +4328,17 @@ fn save_kernel_config(shared: &SharedState, text: &str) -> Result<Value, String>
          sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
     if core_running(shared) && (new_port != prev_port || new_tun != prev_tun) {
         let _busy = proxy_busy_guard(shared);
-        reload_core(shared)?;
-        if shared.lock().unwrap().run.desired_proxy {
-            set_system_proxy(shared, true)?;
-            { shared.lock().unwrap().we_set_proxy = true; }
+        let was_active = shared.lock().unwrap().run.desired_proxy();
+        if new_port != prev_port && was_active { let _ = set_system_proxy(shared, false); }
+        if let Err(e) = reload_core(shared) {
+            let msg = format!("端口/TUN 变化后内核重载失败，系统代理已释放未自动恢复：{}", e);
+            { let mut sh = shared.lock().unwrap(); sh.run.mark_proxy_failed(msg.clone()); sh.proxy_cache = None; }
+            set_terminal_env(shared, false);
+            push_log(shared, &format!("level=error {}", msg));
+            return Err(msg);
+        }
+        if was_active {
+            reapply_system_proxy(shared)?;
             set_terminal_env(shared, true);
         }
         push_log(shared, "内核配置文件已保存，端口/TUN 变化已重启内核生效");
@@ -3952,7 +4346,7 @@ fn save_kernel_config(shared: &SharedState, text: &str) -> Result<Value, String>
         reload_config_tx(shared)?;
         push_log(shared, "内核配置文件已保存并热更新");
     } else {
-        let (has, active) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.run.desired_proxy || sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
+        let (has, active) = { let sh = shared.lock().unwrap(); (!subs(&sh.state).is_empty(), sh.run.desired_proxy() || sh.state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)) };
         if has && active {
             if let Err(e) = ensure_core(shared) { push_log(shared, &format!("level=error 内核启动失败：{}", e)); }
         }
@@ -4348,7 +4742,7 @@ pub fn run() {
     let shared: SharedState = Arc::new(Mutex::new(Shared {
         run: RunState::new(state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false)),
         state, logs: Vec::new(), core: None, core_pid: 0, core_started_at: 0,
-        quitting: false, we_set_proxy: false,
+        quitting: false, proxy_lease: None,
         last_totals: (0, 0, 0), speed: json!({}),
         last_proxy_speed: None, traffic: None, traffic_dirty: false, traffic_saved_at: 0,
         poll_fail_logged: false, last_callback_alert_at: 0, node_switch_at: 0,
@@ -4405,13 +4799,24 @@ pub fn run() {
                         match reload_core(&s3) { Ok(_) => push_log(&s3, "V2 种子订阅下载完成，已热重载内核生效"), Err(e) => push_log(&s3, &format!("level=error V2 种子订阅热重载失败：{}", e)) }
                     }
                 }
-                let states = system_proxy_states(&s3);
-                    let port = state_port(&s3);
-                    let ours = proxy_is_ours(&states, port); // 只看主用服务：非主用服务还指向本软件不代表能上网
-                    let tun_on = s3.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
-                    // 内核常驻（抄 Clash Verge）：有订阅就起内核，系统代理/TUN 开关只改指向/配置
-                    if ours { let mut sh = s3.lock().unwrap(); sh.run.desired_proxy = true; sh.we_set_proxy = true; }
-                    match ensure_core(&s3) {
+                // 启动恢复：当前主用服务仍指向本软件 → 重建租约并置 Active（强杀残留也能安全关闭）；
+                // 否则若其他代理软件占着 → Yielded 等用户手动开启；都不满足 → Off。
+                let lease = lease_from_current_active(&s3);
+                let ours = lease.is_some();
+                if let Some(lease) = lease {
+                    let svc = lease.service.clone();
+                    let mut sh = s3.lock().unwrap();
+                    sh.proxy_lease = Some(lease);
+                    sh.run.mark_proxy_active(Some(svc));
+                    sh.proxy_cache = None;
+                } else if let Some(other) = foreign_occupancy(&s3) {
+                    let mut sh = s3.lock().unwrap();
+                    sh.run.mark_proxy_yielded(other);
+                    sh.proxy_cache = None;
+                }
+                let tun_on = s3.lock().unwrap().state.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
+                // 内核常驻（抄 Clash Verge）：有订阅就起内核，系统代理/TUN 开关只改指向/配置
+                match ensure_core(&s3) {
                         Ok(m) => push_log(&s3, &format!("{}（内核常驻，系统代理{}、TUN{}）", m,
                             if ours { "已开" } else { "未开" }, if tun_on { "已开" } else { "未开" })),
                         Err(e) => push_log(&s3, &format!("level=error 内核自动启动失败：{}", e)),
@@ -4607,7 +5012,7 @@ mod tests {
         let shared: SharedState = Arc::new(Mutex::new(Shared {
             run: RunState::default(),
             state, logs: vec![], core: None, core_pid: 0, core_started_at: 0,
-            quitting: false, we_set_proxy: false,
+            quitting: false, proxy_lease: None,
             last_totals: (0,0,0), speed: json!({}),
             last_proxy_speed: None, traffic: None, traffic_dirty: false, traffic_saved_at: 0,
             poll_fail_logged: false, last_callback_alert_at: 0, node_switch_at: 0, node_switching: false,
@@ -4667,15 +5072,31 @@ mod tests {
         // 其他活着的代理（Clash Verge 198.18 utun6 + 覆盖路由）算外部 TUN 接管
         let ifc = "utun6: flags=8051<UP> mtu 1500\n\tinet 198.18.0.9 --> 198.18.0.9 netmask 0xfffe0000\n";
         let ns = "Destination Gateway Flags Netif Expire\ndefault 192.168.5.1 UGScg en1\n0/1 link#21 UCS utun6\n128.0/1 link#21 UCS utun6\n";
-        assert_eq!(foreign_tun_takeover(ifc, ns, "  interface: en1\n").as_deref(), Some("utun6"));
+        let rt_en = "  interface: en1\n";
+        let ns_en = "default 192.168.5.1 UGScg en1\n";
+        let rt_none = "";
+        assert_eq!(foreign_tun_takeover(ifc, ns, ns_en, rt_en, rt_en, false, false).as_deref(), Some("utun6"));
         // 本软件自己的 198.19.0.1 utun 不算外部
         let ifc_ours = "utun7: flags=8051<UP> mtu 1500\n\tinet 198.19.0.1 --> 198.19.0.1 netmask 0xffff0000\n";
         let ns_ours = ns.replace("utun6", "utun7");
-        assert_eq!(foreign_tun_takeover(ifc_ours, &ns_ours, "  interface: en1\n"), None);
+        assert_eq!(foreign_tun_takeover(ifc_ours, &ns_ours, ns_en, rt_en, rt_en, false, false), None);
         // 无 inet 的空 utun 不算接管
-        assert_eq!(foreign_tun_takeover("utun2: flags=8051<UP,POINTOPOINT> mtu 1380\n", "default 192.168.5.1 UGScg en1\n", "  interface: en1\n"), None);
+        assert_eq!(foreign_tun_takeover("utun2: flags=8051<UP,POINTOPOINT> mtu 1380\n", ns_en, ns_en, rt_en, rt_en, false, false), None);
         // default 直接走外部 utun 也算
-        assert_eq!(foreign_tun_takeover(ifc, "default 198.18.0.1 UGScg utun6\n", "  interface: utun6\n").as_deref(), Some("utun6"));
+        assert_eq!(foreign_tun_takeover(ifc, "default 198.18.0.1 UGScg utun6\n", ns_en, "  interface: utun6\n", rt_en, false, false).as_deref(), Some("utun6"));
+        // IPv6-only 接管（utun 有全局 IPv6 + netstat6 default 走它）也识别；有其他代理进程归属明确
+        let ifc6 = "utun5: flags=8051<UP,POINTOPOINT> mtu 1500\n\tinet6 2001:db8::2 prefixlen 64\n";
+        let ns6 = "default fe80::1%utun5 UGScg utun5\n";
+        assert_eq!(foreign_tun_takeover(ifc6, ns_en, ns6, rt_en, rt_none, false, true).as_deref(), Some("utun5"));
+        // 仅系统 VPN 连通、无其他代理进程 → 不算外部代理（不误判 macOS 系统 VPN）
+        assert_eq!(foreign_tun_takeover(ifc6, ns_en, ns6, rt_en, rt_none, true, false), None);
+        // VPN 连接同时存在 Clash Verge 等其他代理进程 → 保守按外部占用处理
+        assert_eq!(foreign_tun_takeover(ifc6, ns_en, ns6, rt_en, rt_none, true, true).as_deref(), Some("utun5"));
+        // 归属未知但确实接管路由 → 保守报占用（提示里标“未知 utun”）
+        assert!(foreign_tun_takeover(ifc6, ns_en, ns6, rt_en, rt_none, false, false).map(|s| s.starts_with("utun5")).unwrap_or(false));
+        // 仅 netstat6 里出现 ::/0 大前缀路由，没有 route6 default 也算 IPv6 接管
+        let ns6_big = "::/0 fe80::1%utun5 UGScg utun5\n";
+        assert_eq!(foreign_tun_takeover(ifc6, ns_en, ns6_big, rt_en, rt_none, false, true).as_deref(), Some("utun5"));
         // 主用服务指向外部活端口 = 被占用；指向本软件或死端口不算
         let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let p = l.local_addr().unwrap().port();
@@ -4685,7 +5106,30 @@ mod tests {
         assert!(live[0].contains(&format!("127.0.0.1:{}", p)));
         let ours = json!([{"service":"Wi-Fi","active":true,"web":{"enabled":true,"host":"127.0.0.1","port":45617}}]);
         assert!(other_live_proxies(&ours, 45617).is_empty());
+        // 非主用服务（active:false）上的外部代理不影响判定
+        let inactive = json!([{"service":"10G网线","active":false,"web":{"enabled":true,"host":"127.0.0.1","port":p}}]);
+        assert!(other_live_proxies(&inactive, 45617).is_empty());
         drop(l);
         assert!(other_live_proxies(&other, 45617).is_empty()); // 死端口不算占用
+    }
+    #[test]
+    fn proxy_lease_tracks_only_our_protocols() {
+        // 租约只记录实际指向本软件的协议：同一服务里被别的代理写进去的 7897 不算本软件租约
+        let st = json!({"service":"Wi-Fi","active":true,
+            "web":{"enabled":true,"host":"127.0.0.1","port":45617},
+            "secure":{"enabled":true,"host":"127.0.0.1","port":7897},
+            "socks":{"enabled":false,"host":"","port":0}});
+        let lease = ProxyLease::from_state("Wi-Fi".into(), "127.0.0.1".into(), 45617, 7, &st);
+        assert_eq!(lease.service, "Wi-Fi");
+        assert_eq!(lease.port, 45617);
+        assert_eq!(lease.generation, 7);
+        assert!(lease.web && !lease.secure && !lease.socks && lease.any());
+        assert!(lease.has("web") && !lease.has("secure") && !lease.has("socks") && !lease.has("other"));
+        let none = ProxyLease::from_state("Wi-Fi".into(), "127.0.0.1".into(), 45617, 7, &json!({"active":true,"web":{"enabled":false}}));
+        assert!(!none.any());
+        // 部分协议属于 V2、部分被外部改写：关闭时只应关属于 V2 的协议
+        assert!(kind_ours(&st, "web", 45617));
+        assert!(!kind_ours(&st, "secure", 45617));
+        assert!(!kind_ours(&st, "web", 7897));
     }
 }

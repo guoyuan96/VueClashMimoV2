@@ -12,9 +12,18 @@
               <span class="p-head-spacer"></span>
               <button class="p-link" :disabled="busy" @click="testCurrentNode"><Icon name="gauge"/> 测速</button>
             </div>
-            <div v-if="!running && !tun && !proxyOther" class="p-off-note">系统代理未开启 · 当前流量没有走这个节点；延迟是上次测速记录</div>
+            <div v-if="!running && !tun && !proxyOther && proxyState === 'yielded'" class="p-off-note conflict-on">本软件已让出 · 系统代理未由本软件接管，等待手动点击开启</div>
+            <div v-else-if="!running && !tun && !proxyOther" class="p-off-note">系统代理未开启 · 当前流量没有走这个节点；延迟是上次测速记录</div>
             <div v-else-if="!running && !tun && proxyOther" class="p-off-note conflict-on">系统代理正由其他代理软件占用（{{ proxyOther }}）· 本软件与它互斥未抢占，要用本软件请先关闭对方</div>
             <div v-else-if="!running && tun" class="p-off-note tun-on">系统代理未开启，但 TUN 已开启 · 流量经虚拟网卡走这个节点</div>
+            <div class="p-proxy-state" :class="'st-' + proxyState">
+              <span>当前主用服务：<b>{{ activeService || '无法识别' }}</b></span>
+              <span>系统代理归属：<b>{{ proxyOwnerText }}</b></span>
+              <span>V2 状态：<b>{{ proxyStateText }}</b></span>
+            </div>
+            <div v-if="externalReleased && proxyState === 'yielded'" class="p-proxy-tip manual">外部代理已释放，V2 未自动恢复，请手动点击开启。</div>
+            <div v-else-if="manualRequired && proxyState === 'yielded'" class="p-proxy-tip manual">已让出：请手动点击「系统代理」开关重新检查并开启。</div>
+            <div v-else-if="proxyState === 'failed' && proxyError" class="p-proxy-tip fail">{{ proxyError }}</div>
             <div class="p-node-grid">
               <div class="p-node-info">
                 <div class="p-node-name-row">
@@ -86,7 +95,11 @@
       </section>
 </template>
 <script setup>
+import { computed } from 'vue'
 import Icon from './Icon.vue'
-defineProps(['running', 'switching', 'coreUptime', 'busy', 'testCurrentNode', 'tun', 'flagText', 'currentNode', 'displayNode', 'cleanNodeName', 'testing', 'delayClass', 'delayMs', 'nodeDetail', 'nodeTypes', 'autoSelectNodes', 'pickAutoNode', 'nodeLabel', 'delays', 'homeFastestNodes', 'ipLoading', 'loadIpInfo', 'copyText', 'ipInfo', 'ipError', 'ipPlaceCn', 'toggle', 'toggleTun', 'toggleError', 'proxyOther', 'modeTiles', 'mode', 'setMode', 'coreRunning', 'version', 'rulesInfo', 'openKernelConfig'])
+const props = defineProps(['running', 'switching', 'coreUptime', 'busy', 'testCurrentNode', 'tun', 'flagText', 'currentNode', 'displayNode', 'cleanNodeName', 'testing', 'delayClass', 'delayMs', 'nodeDetail', 'nodeTypes', 'autoSelectNodes', 'pickAutoNode', 'nodeLabel', 'delays', 'homeFastestNodes', 'ipLoading', 'loadIpInfo', 'copyText', 'ipInfo', 'ipError', 'ipPlaceCn', 'toggle', 'toggleTun', 'toggleError', 'proxyOther', 'activeService', 'proxyOwner', 'proxyState', 'proxyError', 'externalReleased', 'manualRequired', 'modeTiles', 'mode', 'setMode', 'coreRunning', 'version', 'rulesInfo', 'openKernelConfig'])
+// 只展示后端下发的状态文案，不在前端判断代理所有权/互斥
+const proxyOwnerText = computed(() => ({ ours: '本软件', off: '未启用', other: (props.proxyOther || '其他代理软件'), unknown: '未知（无法识别主用服务）' }[props.proxyOwner] || '未知'))
+const proxyStateText = computed(() => ({ off: '已关闭', starting: '启动中', active: '已接管', yielded: '已让出', failed: '失败' }[props.proxyState] || '未知'))
 const autoMenuOpen = defineModel('autoMenuOpen')
 </script>

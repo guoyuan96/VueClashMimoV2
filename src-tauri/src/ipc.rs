@@ -1,5 +1,5 @@
 // IPC 类型化层（抄 Clash Verge specta 纪律的轻量版）：
-// 44 个字符串通道保留（界面不用大改），但参数解析与错误码集中在此，
+// 46 个字符串通道保留（界面不用大改），但参数解析与错误码集中在此，
 // 不再各通道手写 as_bool/as_str 猜类型；错误带稳定错误码，前端/日志可据此分类。
 use serde_json::Value;
 
@@ -86,6 +86,8 @@ pub const CHANNELS: &[&str] = &[
     "open-log-dir",
     "proxies",
     "proxy-info",
+    "proxy-leftovers",
+    "cleanup-proxy-leftovers",
     "read-clipboard",
     "read-traffic-log",
     "refresh-sub",
@@ -130,6 +132,8 @@ mod tests {
         assert_eq!(classify_error("还没有导入订阅链接"), ErrorCode::NoSubscription);
         assert_eq!(classify_error("TUN 特权助手不可用"), ErrorCode::PrivilegeRequired);
         assert!(known_channel("tun"));
+        assert!(known_channel("proxy-leftovers"));
+        assert!(known_channel("cleanup-proxy-leftovers"));
         assert!(!known_channel("nope"));
     }
 }
