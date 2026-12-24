@@ -2771,9 +2771,9 @@ fn watchdog_loop(shared: SharedState) {
     // 2026-12-25 规范：看门狗只做检测、让出与 UI 状态同步，绝不自动恢复/抢占系统代理。
     // 每 5 秒一轮，只强制读当前主用服务（识别失败返回空数组，不扫描其他服务）：
     //   1) 检测到其他代理软件占用（主用服务指向活着的外部端口，或对方 TUN 在接管流量）：
-    //      若本软件在管理（Active/有租约/开了 TUN）→ 状态置 Yielded：仅按租约释放本软件系统代理项
-    //      （当前已变成 7897 的不碰）、清终端环境变量、关闭本软件 TUN（热重载不杀内核），不杀内核、不改对方设置；
-    //      已 Yielded 则保持 Yielded，不重复清理；
+    //      若本软件在管理（Active/有租约/开了 TUN）→ 状态置 Yielded：看门狗严格只读，绝不写 Wi-Fi 系统代理配置
+    //      （不调用 set_system_proxy/networksetup 写命令、不抢不清理，对方 7897 与我方旧项都保持原样，租约留待用户手动处理）；
+    //      仅清终端环境变量、关闭本软件 TUN（热重载不杀内核），不杀内核、不改对方设置；已 Yielded 则保持、不重复清理；
     //   2) 外部代理释放后：只标记 externalReleased 供 UI 提示，保持 Yielded，绝不自动开启；
     //      只有用户手动点击 start_all 才重新检查并尝试接管；
     //   3) 系统代理被外部直接关闭（无其他软件占用）：同步关闭为 Off、清理本软件租约/终端环境，不抢回。
@@ -2818,13 +2818,8 @@ fn watchdog_loop(shared: SharedState) {
                     (true, Some(u)) => format!("TUN {}", u),
                     _ => String::new(),
                 };
-                // 仅释放本软件租约记录、且当前仍指向本软件端口的项；对方写入的 7897 绝不触碰
-                if lease_exists {
-                    match set_system_proxy(&shared, false) {
-                        Ok(_) => {}
-                        Err(e) => push_log(&shared, &format!("level=warning 互斥让出时释放本软件系统代理租约失败：{}", e)),
-                    }
-                }
+                // 2026-12-25 最新口径：看门狗严格只读，绝不写 Wi-Fi 系统代理配置（不调用 set_system_proxy/networksetup 写命令）。
+                // 对方正在使用代理/监听端口时，本软件只更新状态主动让出；租约保留，由用户手动关闭/开启时再按“当前仍指向本软件才处理”清理。
                 set_terminal_env(&shared, false);
                 // 关闭本软件 TUN：按现有安全流程改配置+热重载；不杀内核、不改系统代理
                 if tun_on {
@@ -2841,7 +2836,7 @@ fn watchdog_loop(shared: SharedState) {
                     sh.run.mark_proxy_yielded(what.clone());
                     sh.proxy_cache = None;
                 }
-                push_log(&shared, &format!("检测到其他代理软件占用（{}），本软件互斥让出：仅释放本软件租约与终端环境、TUN 同步关闭，不修改对方代理、不杀内核，等待用户手动开启", what));
+                push_log(&shared, &format!("检测到其他代理软件占用（{}），本软件互斥让出：看门狗只读不动系统代理配置、不抢不清理，仅清终端环境、TUN 同步关闭，不杀内核，等待用户手动开启", what));
             }
             continue;
         }
@@ -2855,16 +2850,16 @@ fn watchdog_loop(shared: SharedState) {
             continue;
         }
         if !active_known { continue; } // 主用服务识别失败：不做判断、不抢、不改状态
-        // 系统代理被外部直接关闭/清空（无其他代理软件占用）：同步为 Off，不抢回、不杀内核
+        // 系统代理被外部直接关闭/清空（无其他代理软件占用）：看门狗只同步本地状态为 Off，绝不写系统代理配置，不抢回、不杀内核
         if pstate == ProxyState::Active && owner != ProxyOwner::Ours {
-            if lease_exists { let _ = set_system_proxy(&shared, false); }
             set_terminal_env(&shared, false);
             {
                 let mut sh = shared.lock().unwrap();
                 sh.run.mark_proxy_off();
+                sh.proxy_lease = None; // 只作废内部租约记录，不调用任何 networksetup 写操作
                 sh.proxy_cache = None;
             }
-            push_log(&shared, "系统代理已不再由本软件接管（已被外部关闭或仅剩失效死端口），已同步为关闭、不抢回（内核常驻不杀）");
+            push_log(&shared, "系统代理已不再由本软件接管（已被外部关闭或仅剩失效死端口），已同步为关闭、不抢回、不改系统代理配置（内核常驻不杀）");
         }
     }
 }

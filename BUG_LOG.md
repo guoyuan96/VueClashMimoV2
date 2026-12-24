@@ -392,7 +392,21 @@
   - 收尾：V2 已 SIGTERM 退出且无 V2 内核残留；数据目录 `renderer-dist` 恢复干净构建（无 `probe.js`）；Wi-Fi 已还原为 Clash Verge 的 127.0.0.1:7897（scutil 7897、curl 200），10G/Thunderbolt 旧版 45617 残留已按诊断清理为关闭；Clash Verge 进程 pid 96241/96248 全程未变。
 - 已知限制/未真机覆盖：主用服务识别失败、操作期间默认路由切换回滚、IPv6-only/TUN/VPN 归属判定由 Rust 单测覆盖，未在本机伪造网络切换实测；本轮未做真实 TUN 开/关回归（TUN 入口占用拒绝已验证）；Clash Verge 自带 guard 会在数秒到数十秒内把系统代理写回 7897，因此 V2 真机成功打开需在对方 guard 尚未写回的空闲窗口进行，日常使用应保持两者只开其一。
 
+## 2026-12-25 看门狗严格只读：不再定时写 Wi-Fi 系统代理配置（#看门狗只读 #不写WiFi代理 #不抢ClashVerge #热更新）
+
+- 用户口径（最高优先级）：Clash Verge 已开启代理、监听端口并使用配置时，看门狗不得定时写 Wi-Fi 代理配置、不得抢；系统代理/TUN/内核/端口都不与 Clash Verge 争 Wi-Fi 代理配置。
+- 修改 `src-tauri/src/app.rs` 的 `watchdog_loop`：
+  - 删除“检测到外部占用时按租约调用 `set_system_proxy(false)` 释放本软件项”的全部写操作；看门狗函数内不再出现 `set_system_proxy` 调用、不再直接执行 `networksetup`（测试断言锁死）。
+  - 外部占用时只更新状态机为 `Yielded`、清终端环境变量、同步关闭本软件 TUN（仅改 V2 自己的配置并热重载，不杀内核），保留内部租约记录供用户手动关闭/重新开启时按“当前仍指向本软件才处理”清理；不碰对方 7897，也不清理 Wi-Fi 上任何项。
+  - 系统代理被外部关闭/改走（不再属于本软件）时只把本地状态置 `Off` 并作废内部租约记录，不调用任何 `networksetup` 写操作。
+  - 日志文案更新为“看门狗只读不动系统代理配置、不抢不清理…”。
+- 测试：`tests/unit.test.mjs` 看门狗断言改为严格只读（禁止 `set_system_proxy(`、`run_cmd(`、`setwebproxy*` 等写命令）；`npm test` 44/44；`cargo test` 21/21；`cargo check` 0 warning。
+- 构建与部署：`npm run build`、`npx tauri build --bundles app` 成功（81.73 MiB，可执行文件 md5 `a8a90e4797cb7751798713228b2d00f6`），已部署 `~/Desktop/VueClashMimoV2.app`；已热更新数据目录 `~/Library/Application Support/VueClashMimoV2/renderer-dist`（干净构建，无探针）。
+- 真机复测（05:33–05:34，Clash Verge pid 96241/内核 96248 全程未动）：Wi-Fi 空闲窗口启动 V2 → 点系统代理成功（Wi-Fi 三协议 45617，状态 active/ours，首页“已接管”）；经 45617 访问 baidu=200、gstatic=204。随后 Clash Verge guard 写回 7897：≤5 秒 V2 自动置 yielded（proxyError 显示外部 7897，UI 已让出、手动开启），Wi-Fi 保持 7897 未被 V2 改写；**看门狗日志未出现任何“释放租约/写配置”动作**；10G/Thunderbolt 未被日常开关触碰。测后已停 V2、清探针并恢复干净 renderer-dist；Wi-Fi=127.0.0.1:7897（scutil 7897，经 7897 访问 200），Clash Verge 正常。
+- 构建缓存清理：测试/构建完成后按用户要求删除 `src-tauri/target`、`node_modules`、`dist`、`renderer-dist`、`src-tauri/gen` 等编译/缓存产物，仅保留源码（部署的 `~/Desktop/VueClashMimoV2.app` 与数据目录热更新文件不受影响）。
+
 ## 更新日志
+- 2026-12-25 看门狗严格只读（05:34）：移除 `watchdog_loop` 内两处 `set_system_proxy(false)` 写调用，外部占用/外部关闭时只更新状态（Yielded/Off）与内部租约、清终端、关自有 TUN，绝不写 Wi-Fi 代理配置、不抢不清理；测试锁死看门狗不得调用 `set_system_proxy`/`networksetup` 写命令；npm 44/44、cargo 21/21、release md5 `a8a90e4797cb7751798713228b2d00f6` 已部署 Desktop 并热更新 renderer-dist；真机 CV 占 7897：V2 窗口期打开 45617 联网 200/204，被 guard 改回后 ≤5 秒让出且不写配置，CV 进程未动；测后已清理编译/缓存仅留源码。
 - 2026-12-25 代理互斥规范（00:26）：新增 `ProxyState` 五态状态机（替代 `desired_proxy` 布尔）、`ProxyLease` 租约（只关仍指向本软件端口的租约服务/协议，CV 的 7897 不动）；开启强制实时探测主用服务、写前写后确认、变化回滚，不再遍历全部服务；外部占用/TUN（新增 IPv6 路由、系统 VPN 与进程归属判定）→ 拒绝开启/让出 Yielded，外部释放只提示不自动恢复，必须手动点击重新检查；新增 `proxy-leftovers` 只读诊断 + `cleanup-proxy-leftovers` 确认清理（设置页入口）；`config_tx` 全局事务锁 + 指纹提交后更新；前端首页显示主用服务/代理归属/V2 状态/手动开启提示；单测 npm 44/44、cargo 21/21、release 81.73 MiB md5 `7f23b07865a71dfa788934ca2135d619`；真机：Verge 占 7897 时拒绝、释放后 ≥60s 不自动恢复、空闲窗口打开 45617 联网 200/204、被 guard 改回后 ≤5s 让出不杀内核、手动关闭只关 Wi-Fi、旧版 10G/Thunderbolt 45617 由诊断清理，CV 进程/配置/端口全程未动。
 - 2026-12-24 V2 与 Clash Verge 互斥：其他软件活着占用主用服务系统代理/其 TUN 接管时，打开系统代理与 TUN 直接拒绝并显示原因；看门狗改 5 秒被动同步，占用或外部关闭即让出（只关本软件代理、TUN 同步关闭，不抢回、不杀内核）；state 增 systemProxyOwner/Other，首页提示“被其他代理软件占用”；真机点测双向互斥通过（单测 44/44、cargo 18/18，md5 `4cf8d8bd636cfd770e069755c833004e`）。
 - 2026-12-24 核心三件事与多网卡修复：热重载后 apply_selection 保留所选节点/智能分组切节点落盘；查 IP 与接管验证改走系统代理同一 mixed 端口并移除 ip-check；系统代理打开直接接管无确认框（删 ConfirmDialog/toggle-force/CONFLICT）；新增主用网络服务判定（active_service_name/ProxyOwner），看门狗 2 秒只读主用服务、被改走/关闭即重新接管；set_system_proxy 差异写+回读补写 4 轮；启动/退出竞态防孤儿内核；真机点测系统代理/三模式/TUN/退出全通过（单测 44/44、cargo 17/17）。
